@@ -33,7 +33,10 @@ func relationObject(key domain.RelationKey, format model.RelationFormat) objects
 }
 
 func TestService_ListRelationsWithValue(t *testing.T) {
-	now := time.Now()
+	// Pin "now" to midday, away from DST changes: the fixtures sit up to
+	// 30 minutes before it and must still fall on the same day. With
+	// time.Now() the test failed in the first half hour after midnight.
+	now := time.Date(2024, time.June, 15, 12, 0, 0, 0, time.Local)
 	store := objectstore.NewStoreFixture(t)
 	store.AddObjects(t, spaceId, []objectstore.TestObject{
 		// relations
