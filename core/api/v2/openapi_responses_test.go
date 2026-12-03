@@ -100,13 +100,64 @@ func TestOpenAPIGrantDiscoveryResponses(t *testing.T) {
 	}
 }
 
+func TestPairingOpenAPIResponses(t *testing.T) {
+	type response struct {
+		schema string
+		codes  []string
+	}
+	challenge := map[string]response{
+		"201": {"CreateChallengeResponse", nil},
+		"400": {"ValidationError", []string{"bad_request"}},
+		"403": {"ForbiddenError", nil},
+		"429": {"PairingError", []string{"pairing_rate_limited"}},
+		"500": {"ServerError", nil},
+		"503": {"PairingError", []string{"account_not_running"}},
+	}
+	exchange := map[string]response{
+		"201": {"CreateApiKeyResponse", nil},
+		"400": {"PairingError", []string{"bad_request", "incorrect_answer"}},
+		"403": {"ForbiddenError", nil},
+		"404": {"PairingError", []string{"invalid_challenge_id"}},
+		"409": {"PairingError", []string{"challenge_not_approved"}},
+		"429": {"PairingError", nil},
+		"500": {"ServerError", nil},
+		"503": {"PairingError", []string{"account_not_running"}},
+	}
+	for _, version := range []string{"v1", "v2"} {
+		for _, form := range []string{"json", "yaml"} {
+			t.Run(version+"/"+form, func(t *testing.T) {
+				body, err := os.ReadFile("../docs/" + version + "/openapi." + form)
+				require.NoError(t, err)
+				var doc responseContractDocument
+				if form == "json" {
+					require.NoError(t, json.Unmarshal(body, &doc))
+				} else {
+					require.NoError(t, yaml.Unmarshal(body, &doc))
+				}
+				assert.ElementsMatch(t, []string{"object", "status", "code", "message"}, doc.Components.Schemas["PairingError"].Required)
+				for path, want := range map[string]map[string]response{"challenges": challenge, "api_keys": exchange} {
+					op := doc.Paths["/"+version+"/auth/"+path]["post"]
+					require.Len(t, op.Responses, len(want), path)
+					for status, contract := range want {
+						res := op.Responses[status]
+						assert.Equal(t, "#/components/schemas/"+contract.schema, res.Content["application/json"].Schema.Ref, "%s %s", path, status)
+						for _, code := range contract.codes {
+							assert.Contains(t, res.Description, code, "%s %s", path, status)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestV2OpenAPIResponsePolicies(t *testing.T) {
 	jsonBody, err := os.ReadFile("../docs/v2/openapi.json")
 	require.NoError(t, err)
 	var jsonDoc responseContractDocument
 	require.NoError(t, json.Unmarshal(jsonBody, &jsonDoc))
 	jsonOperations := responseContractOperations(t, jsonDoc)
-	require.Len(t, jsonOperations, 59)
+	require.Len(t, jsonOperations, 64)
 
 	yamlBody, err := os.ReadFile("../docs/v2/openapi.yaml")
 	require.NoError(t, err)
@@ -137,6 +188,16 @@ func TestV2OpenAPIResponsePolicies(t *testing.T) {
 		assert.Empty(t, file["get"].Responses["304"].Content)
 		assert.Empty(t, file["head"].Responses["200"].Content)
 		assert.Empty(t, file["head"].Responses["304"].Content)
+		space := doc.Components.Schemas["Space"]
+		for _, field := range []string{"role", "member_count"} {
+			assert.Contains(t, space.Required, field, form)
+			property, ok := space.Properties[field].(map[string]any)
+			require.True(t, ok, "%s Space.%s", form, field)
+			assert.Equal(t, true, property["readOnly"], "%s Space.%s", form, field)
+			for _, name := range []string{"SpaceRow", "SpaceReceipt", "CreateSpaceRequest", "UpdateSpaceRequest"} {
+				assert.NotContains(t, doc.Components.Schemas[name].Properties, field, "%s %s", form, name)
+			}
+		}
 		for _, schema := range []string{"Space", "SpaceRow", "MemberRow"} {
 			assert.Contains(t, doc.Components.Schemas[schema].Properties, "icon_image", "%s %s", form, schema)
 		}
@@ -219,11 +280,19 @@ func TestV2OpenAPIResponsePolicies(t *testing.T) {
 	assert.Equal(t, "#/components/schemas/ForbiddenError", forbiddenAlternatives[0].Ref)
 	assert.Equal(t, "#/components/schemas/Error", forbiddenAlternatives[1].Ref)
 
+	// the sync read's own statuses, named: a renumbered refusal must not
+	// pass on an unchanged total
+	syncStatuses := make([]string, 0, len(jsonOperations["get_sync_status"].Responses))
+	for status := range jsonOperations["get_sync_status"].Responses {
+		syncStatuses = append(syncStatuses, status)
+	}
+	assert.ElementsMatch(t, []string{"200", "400", "401", "403", "404", "500", "501"}, syncStatuses)
+
 	pairCount := 0
 	for _, operation := range jsonOperations {
 		pairCount += len(operation.Responses)
 	}
-	assert.Equal(t, 403, pairCount, "the checked-in response inventory changes only deliberately")
+	assert.Equal(t, 487, pairCount, "the checked-in response inventory changes only deliberately")
 
 	dryRunCreates := stringSet(
 		"add_chat_message", "create_chat", "create_collection", "create_object", "create_property",
@@ -240,7 +309,7 @@ func TestV2OpenAPIResponsePolicies(t *testing.T) {
 		// dryRunCreates: its 200 is ALSO the answer for an object that already
 		// has a discussion, and that description says so rather than
 		// claiming the 200 is a dry run only
-		"create_discussion",
+		"create_discussion", "publish_object", "remove_publication",
 	)
 	requestBodyLimited := stringSet(
 		"add_chat_message", "create_chat", "create_collection", "create_property", "create_query", "create_space",
@@ -252,17 +321,39 @@ func TestV2OpenAPIResponsePolicies(t *testing.T) {
 	// A concurrency cap is not a rate limit: the streams refuse when too many
 	// are held AT ONCE, in v2's own envelope, so they declare their own 429
 	// rather than the shared limiter's legacy one.
-	resourceLimited := stringSet("stream_chat_messages", "stream_space_chats", "stream_space_search")
+	resourceLimited := stringSet("stream_chat_messages", "stream_space_chats", "stream_space_search", "stream_spaces")
+
+	// The operations that need the space loaded on this device: every write
+	// into a space and every read of live state. Each waits a bounded time
+	// for a loading space and then answers 503 space_loading
+	// (v2service.ensureSpaceLoaded); a store read never does.
+	spaceLoadGated := stringSet(
+		"update_space", "create_object", "create_template", "create_type", "update_type", "delete_type",
+		"create_property", "update_property", "delete_property", "create_query", "create_collection",
+		"upload_file", "patch_object", "delete_object", "restore_object", "create_chat", "add_chat_message",
+		"edit_chat_message", "delete_chat_message", "toggle_chat_reaction", "read_chat", "publish_chat_status",
+		"create_widget", "update_widget", "delete_widget", "create_discussion", "publish_object",
+		"get_object", "get_type", "get_chat_messages", "stream_chat_messages",
+		"get_query_objects", "get_query_views", "get_collection_objects", "get_collection_views",
+		"list_widgets", "download_file", "head_file",
+		// a store read, except when ?type= names a built-in type the space
+		// has not installed: its id is derived in the space
+		"list_templates",
+	)
+	for operationId := range spaceLoadGated {
+		require.Contains(t, jsonOperations, operationId, "the gated set names an operation the document does not have")
+	}
 
 	for operationId, operation := range jsonOperations {
 		if operationId == "create_auth_challenge" || operationId == "create_api_key" {
-			// Shared pairing handlers run outside all authenticated v2 gates.
-			assert.Len(t, operation.Responses, 4)
-			assert.Contains(t, operation.Responses, "201")
-			assert.Equal(t, "#/components/schemas/ValidationError", operation.Responses["400"].Content["application/json"].Schema.Ref)
-			assert.Equal(t, "#/components/schemas/ForbiddenError", operation.Responses["403"].Content["application/json"].Schema.Ref)
-			assert.Equal(t, "#/components/schemas/ServerError", operation.Responses["500"].Content["application/json"].Schema.Ref)
+			// These unauthenticated operations have their own error contract,
+			// including a 503 when the account is unavailable.
 			continue
+		}
+		if spaceLoadGated[operationId] {
+			assert.Equal(t, "#/components/responses/SpaceLoading", operation.Responses["503"].Ref, "%s bounded load wait", operationId)
+		} else {
+			assert.NotContains(t, operation.Responses, "503", "%s does not wait for a loading space", operationId)
 		}
 		for status, component := range map[string]string{
 			"401": "Unauthorized",
@@ -296,6 +387,8 @@ func TestV2OpenAPIResponsePolicies(t *testing.T) {
 		}
 		if requestBodyLimited[operationId] {
 			assert.Equal(t, "#/components/responses/RequestTooLarge", operation.Responses["413"].Ref, "%s body cap", operationId)
+		} else if operationId == "publish_object" {
+			assert.Contains(t, operation.Responses["413"].Description, "publication")
 		} else {
 			assert.NotContains(t, operation.Responses, "413", "%s has no assertion-linked body cap", operationId)
 		}

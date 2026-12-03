@@ -233,24 +233,25 @@ func opEnvelopeProse(op string) string {
 // about set_cell). Its own table, because the op table's entries are built
 // by opSchema, which reads this.
 var v2OpAbout = map[string]string{
-	"set_properties":  "Sets, adds to, removes from or unsets property values on the object",
-	"set_type":        "Changes the object's type and converts the document to the new type's layout",
-	"update_block":    "Changes fields of one existing block, found by id or by its text",
-	"replace_subtree": "Replaces one block and its descendants with new blocks",
-	"insert_blocks":   "Inserts new blocks or markdown after, before or inside a block, or at either end of the document",
-	"move_block":      "Moves a block and its subtree to a new place",
-	"delete_block":    "Deletes a childless block found by id or by its text, or its whole subtree with recursive set to true",
-	"replace_text":    "Replaces text inside one block, markup preserved",
-	"set_cell":        "Sets one table cell, by row and column",
-	"update_view":     "Changes a view's fields or columns on the object's dataview",
-	"insert_view":     "Adds a view to the object's dataview, with defaults or copied from another",
-	"move_view":       "Reorders a view among the dataview's views",
-	"delete_view":     "Deletes a view from the dataview; the last one is refused",
-	"add_property":    "Adds one property to the type's field list; an unknown name creates it, with the given format",
-	"remove_property": "Takes one property off the type's field list; the property and its values stay in the space",
-	"move_property":   "Reorders one property within its section of the type",
-	"add_items":       "Adds objects to the collection, by id",
-	"remove_items":    "Removes objects from the collection, by id",
+	"set_layout_width": "Sets or clears the width of a page, template, or object type",
+	"set_properties":   "Sets, adds to, removes from or unsets property values on the object",
+	"set_type":         "Changes the object's type and converts the document to the new type's layout",
+	"update_block":     "Changes fields of one existing block, found by id or by its text",
+	"replace_subtree":  "Replaces one block and its descendants with new blocks",
+	"insert_blocks":    "Inserts new blocks or markdown after, before or inside a block, or at either end of the document",
+	"move_block":       "Moves a block and its subtree to a new place",
+	"delete_block":     "Deletes a childless block found by id or by its text, or its whole subtree with recursive set to true",
+	"replace_text":     "Replaces text inside one block, markup preserved",
+	"set_cell":         "Sets one table cell, by row and column",
+	"update_view":      "Changes a view's fields or columns on the object's dataview",
+	"insert_view":      "Adds a view to the object's dataview, with defaults or copied from another",
+	"move_view":        "Reorders a view among the dataview's views",
+	"delete_view":      "Deletes a view from the dataview; the last one is refused",
+	"add_property":     "Adds one property to the type's field list; an unknown name creates it, with the given format",
+	"remove_property":  "Takes one property off the type's field list; the property and its values stay in the space",
+	"move_property":    "Reorders one property within its section of the type",
+	"add_items":        "Adds objects to the collection, by id",
+	"remove_items":     "Removes objects from the collection, by id",
 }
 
 // opSchema builds one op's strict schema: its own sentence first, then the
@@ -301,6 +302,11 @@ const v2ViewBlockPropDef = `"block":{"$ref":"#/$defs/blockRef","description":"a 
 const v2ViewFieldsDef = `"name":{"type":["string","null"],"maxLength":4096},` +
 	`"type":{"type":["string","null"],"enum":["table","list","gallery","kanban","calendar","graph",null]},` +
 	`"group_by":{"type":["string","null"],"maxLength":256,"description":"property key to group by (kanban/board views)"},` +
+	`"groups":{"type":["array","null"],"maxItems":512,"description":"kanban columns in display order: option names of group_by, a select property; options left out follow in option order. A board with no stored order already shows option order (as declared), so send groups only for another order. null in the list is the no-value column, first unless placed. An entry may be {name, hidden, background_color}","items":{"type":["string","null","object"],"maxLength":4096,"additionalProperties":false,"properties":{` +
+	`"name":{"type":["string","null"],"maxLength":4096,"description":"option name; null is the no-value column"},` +
+	`"id":{"type":"string","maxLength":256,"description":"an option id instead of name, as the object document spells it"},` +
+	`"hidden":{"type":["boolean","null"]},` +
+	`"background_color":{` + v2IconColorProp + `}}}},` +
 	`"cover_property":{"type":["string","null"],"maxLength":256},` +
 	`"end_property":{"type":["string","null"],"maxLength":256},` +
 	`"hide_icon":{"type":["boolean","null"]},` +
@@ -339,6 +345,11 @@ func v2ViewCreateFieldsDef() string {
 		}
 	}
 	fields["filters"]["description"] = "filter nodes (schema kind filters), at most 32 at the top level (group more under and/or nodes); a created view takes nodes only; the compact string is the query's top-level filter"
+	// the column order is authored by option NAME and resolved by the view
+	// ops; a created view's JSON goes to the document import as it is, which
+	// would store the names where option ids belong. A query's board is
+	// ordered with insert_view or update_view on it.
+	delete(fields, "groups")
 	out, err := json.Marshal(fields)
 	if err != nil {
 		panic(fmt.Sprintf("view create field defs: %v", err))
@@ -368,7 +379,7 @@ const v2ViewColumnsListDef = `"columns":{"type":"array","maxItems":64,"items":{"
 
 // v2ViewSetPropDef is the shared `set` channel of update_view and insert_view:
 // the authorable §6.2 view-level fields, merge semantics.
-const v2ViewSetPropDef = `"set":{"type":"object","maxProperties":18,"additionalProperties":false,"description":"merge: only the named fields change, null clears one to its default. sorts and filters replace whole. filter is the compact-string alternative to filters; never both. Columns use the columns channel.","properties":{` +
+const v2ViewSetPropDef = `"set":{"type":"object","maxProperties":19,"additionalProperties":false,"description":"merge: only the named fields change, null clears one to its default. sorts, filters and groups replace whole. filter is the compact-string alternative to filters; never both. Columns use the columns channel.","properties":{` +
 	v2ViewFieldsDef + `,` +
 	`"filter":{"type":"string","maxLength":4096,"description":"compact filter syntax (schema kind filters serves the grammar); parsed server-side into filters"}}}`
 
@@ -384,7 +395,7 @@ const v2ViewColumnsPropDef = `"columns":{"type":"object","maxProperties":64,"des
 // (null included) would silently defeat it (§8.19-E).
 var v2ViewSetPropDefNoName = strings.Replace(strings.Replace(v2ViewSetPropDef,
 	`"name":{"type":["string","null"],"maxLength":4096},`, "", 1),
-	`"maxProperties":18`, `"maxProperties":17`, 1)
+	`"maxProperties":19`, `"maxProperties":18`, 1)
 
 // v2TypePropertyRefDef is how the type ops name a property: the api key this
 // surface serves, or a display name. Everything on this surface resolves the
@@ -409,16 +420,24 @@ const v2TypePositionPropDef = `"position":{"type":"string","enum":["first","last
 // calendar arithmetic itself and gets the year wrong without a refusal.
 const apiV2PropertyValues = `A list-shaped key takes an array of option names or object ids; a date takes a date string such as 2026-08-01 or 2026-08-01T09:30:00Z rather than unix seconds`
 
+const apiV2LayoutWidth = `"layout_width_percent":{"type":["number","null"],"description":"Width in percent from 100 (standard) to 200 (widest). On a type this sets the default for its pages. Out-of-range values clamp with a warning. Send null to clear the default or override."}`
+
 // v2OpSchemas maps each PATCH op to its strict schema + single-op example.
 var v2OpSchemas = map[string]v2SchemaKind{
 	"set_properties": {
 		endpoint: v2OpsEndpoint,
 		schema: opSchema("set_properties", nil,
+			apiV2LayoutWidth,
 			`"set":{"type":"object","maxProperties":128,"additionalProperties":{"type":["string","number","boolean","array","null"],"maxLength":1048576,"maxItems":2048,"items":{"type":["string","number","boolean","null"],"maxLength":4096}},"description":"property key → value. `+apiV2PropertyValues+`; presence is meaningful — an empty array means present-but-empty; unknown select option names are created"}`,
 			`"unset":{"type":"array","maxItems":128,"items":{"type":"string","maxLength":256},"description":"property keys to remove"}`,
 			`"add":{"type":"object","maxProperties":128,"additionalProperties":{"type":"array","maxItems":128,"items":{"type":"string","maxLength":4096}},"description":"list-shaped keys only (select, multi_select, objects, files): append entries without rewriting the array — existing entries are never duplicated; unknown option NAMES are created"}`,
 			`"remove":{"type":"object","maxProperties":128,"additionalProperties":{"type":"array","maxItems":128,"items":{"type":"string","maxLength":4096}},"description":"list-shaped keys only: delete matching entries — absent entries (and absent keys) are a no-op; a key may appear in only one of set/unset/add/remove"}`),
 		example: `{"op":"set_properties","set":{"status":["Done"],"due_date":"2026-08-01"},"add":{"tags":["Urgent"]},"unset":["reviewer"]}`,
+	},
+	"set_layout_width": {
+		endpoint: v2OpsEndpoint,
+		schema:   opSchema("set_layout_width", []string{"layout_width_percent"}, apiV2LayoutWidth),
+		example:  `{"op":"set_layout_width","layout_width_percent":175}`,
 	},
 	"set_type": {
 		endpoint: v2OpsEndpoint,
@@ -508,7 +527,7 @@ var v2OpSchemas = map[string]v2SchemaKind{
 			`"position":{"type":"string","enum":["first","last"],"description":"at most one of after/before/position; omitted = append; the FIRST view is the client's default tab"}`,
 			v2ViewSetPropDefNoName,
 			v2ViewColumnsPropDef),
-		example: `{"op":"insert_view","name":"Board","copy_from":"viewAll1","set":{"type":"kanban","group_by":"status"}}`,
+		example: `{"op":"insert_view","name":"Board","copy_from":"viewAll1","set":{"type":"kanban","group_by":"status","groups":["Suggested","Upcoming","Watched"]}}`,
 	},
 	"move_view": {
 		endpoint: v2ViewOpsEndpoints,
@@ -540,12 +559,13 @@ var v2OpSchemas = map[string]v2SchemaKind{
 			v2TypePropertyRefDef,
 			`"format":{"type":"string","enum":[`+v2PropertyFormatEnum+`],"description":"required when no property answers to the name yet, which is the case where this op creates one; on one that exists it must match the format it already has"}`,
 			v2TypeSectionPropDef,
-			`"options":{"type":"array","maxItems":`+strconv.Itoa(maxV2PropertyOptions)+`,"description":"select and multi_select only: the option names the property may take. Creating one needs create_missing_options=true.","items":{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","maxLength":4096},"color":{"type":"string","maxLength":64}}}}`,
+			`"options":{"type":"array","maxItems":`+strconv.Itoa(maxV2PropertyOptions)+`,"description":"select and multi_select only: the option names the property may take, in the order they read (a status in life-cycle order; a kanban grouped by it shows its columns in that order). The options of a property this op creates are created with it; a new name on a property that exists needs create_missing_options=true.","items":{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","maxLength":4096},"color":{"type":"string","maxLength":64}}}}`,
 			v2TypeAfterPropDef, v2TypeBeforePropDef, v2TypePositionPropDef),
-		// no `options`: creating them needs ?create_missing_options=true, and an
-		// example that only works with a non-default query param is one a
-		// caller copies and gets refused by.
-		example: `{"op":"add_property","property":"Harvest Season","format":"select","section":"featured"}`,
+		// the options need no flag: they belong to the property this op
+		// creates (a new name on an existing property would need
+		// ?create_missing_options=true, and an example that only works with a
+		// non-default query param is one a caller copies and gets refused by)
+		example: `{"op":"add_property","property":"Harvest Season","format":"select","section":"featured","options":[{"name":"Spring"},{"name":"Summer"},{"name":"Autumn"}]}`,
 	},
 	"remove_property": {
 		endpoint: v2TypeOpsEndpoint,
@@ -579,8 +599,13 @@ var v2OpSchemas = map[string]v2SchemaKind{
 func (s *Service) SchemaOp(op string) (v2model.SchemaEntry, error) {
 	entry, ok := v2OpSchemas[op]
 	if !ok {
+		var issues []v2model.Issue
+		if tip, ok := schemaOpTip(op); ok {
+			issues = append(issues, tip)
+		}
 		return v2model.SchemaEntry{}, v2model.NotFound(
-			fmt.Sprintf("unknown op %q — available ops: %s", op, strings.Join(v2AllOpNames(), ", ")))
+			fmt.Sprintf("unknown op %q — available ops: %s", op, strings.Join(v2AllOpNames(), ", ")),
+			issues...)
 	}
 	schema, err := strictDiscoverySchema(json.RawMessage(entry.schema))
 	if err != nil {

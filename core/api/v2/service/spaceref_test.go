@@ -120,6 +120,31 @@ func TestShortSpaceRefs(t *testing.T) {
 	})
 }
 
+// TestReservedSpaceRefTail: GET /v2/spaces/stream is the spaces stream, so a
+// space served as "stream" could not be read back through GET-one. A tail is
+// six base32 characters, and "stream" is one of them; such a space keeps its
+// full id. Its neighbour, whose tail is merely near, shortens as usual — a
+// guard that kept everything full would fail on it.
+func TestReservedSpaceRefTail(t *testing.T) {
+	// given: two shaped ids, one whose CID half ends in "stream"
+	reserved := "bafyreiay4rdeleruyuy6x575hvhtifedmjq4g3ojpffvpbgmuackstream" + testReplKey
+	neighbour := "bafyreiay4rdeleruyuy6x575hvhtifedmjq4g3ojpffvpbgmuackstreaq" + testReplKey
+	require.True(t, isSpaceIdShaped(reserved), "the fixture id must take the production shape, or it would never shorten")
+	require.Equal(t, "stream", spaceIdTail(reserved))
+	want := map[string]string{neighbour: "streaq"}
+
+	// when
+	got := shortSpaceRefs([]string{reserved, neighbour})
+
+	// then
+	assert.Equal(t, want, got)
+	assert.Equal(t, reserved, shortSpaceRef([]string{reserved, neighbour}, reserved))
+	// and the reference still resolves when a caller types it on a longer route
+	idx, matches := matchSpaceRef([]string{reserved, neighbour}, "stream")
+	assert.Equal(t, 1, matches)
+	assert.Equal(t, 0, idx)
+}
+
 func TestMatchSpaceRef(t *testing.T) {
 	ids := realSpaceIds()
 
@@ -324,7 +349,7 @@ func TestSpacesSurfaceServesShortRefs(t *testing.T) {
 		// given
 		fx := newV2FixtureBare(t)
 		fx.registerSpaceView(t, realSpaceEval, "APIv2 eval", "The eval space")
-		want := v2model.Space{Id: "hxwz2i", Name: "APIv2 eval", Description: "The eval space"}
+		want := v2model.Space{SpaceRow: v2model.SpaceRow{Id: "hxwz2i", Name: "APIv2 eval", Description: "The eval space"}, Role: "no_permissions"}
 
 		// when: the store is addressed by the FULL id (the route middleware
 		// has already resolved), and the served id is the short one
@@ -373,7 +398,7 @@ func TestSpacesSurfaceServesFullRefsOnRequest(t *testing.T) {
 		// given
 		fx := newV2FixtureBare(t)
 		fx.registerSpaceView(t, realSpaceEval, "APIv2 eval", "The eval space")
-		want := v2model.Space{Id: realSpaceEval, Name: "APIv2 eval", Description: "The eval space"}
+		want := v2model.Space{SpaceRow: v2model.SpaceRow{Id: realSpaceEval, Name: "APIv2 eval", Description: "The eval space"}, Role: "no_permissions"}
 
 		// when: the route middleware has already resolved the caller's short
 		// reference to this full id — accepting is unchanged, serving is not

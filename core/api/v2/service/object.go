@@ -49,6 +49,9 @@ type ObjectQuery struct {
 	Block   string
 	Ids     string // compact (default) = the edit shape | full = the export shape (C4)
 	Format  string // anyblock (default) | md
+	// noLink leaves the link member out: a type read (GetType) serves the
+	// type's schema, and the deep link is for object creates and reads
+	noLink bool
 }
 
 // objectReadPlan is the validated form of a ObjectQuery.
@@ -122,7 +125,8 @@ func (q ObjectQuery) validate() (objectReadPlan, error) {
 		plan.markdown = true
 	default:
 		return plan, v2model.ValidationFailed("invalid format value",
-			v2model.Issue{Path: "format", Message: fmt.Sprintf("unknown value %q", q.Format), Hint: "allowed: anyblock, md"})
+			enumIssue("format", q.Format, "a read format", []string{V2FormatAnyblock, V2FormatMd},
+				v2model.Issue{Path: "format", Message: fmt.Sprintf("unknown value %q", q.Format), Hint: "allowed: anyblock, md"}))
 	}
 
 	if q.Include != "" {
@@ -136,7 +140,8 @@ func (q ObjectQuery) validate() (objectReadPlan, error) {
 			case "":
 			default:
 				return plan, v2model.ValidationFailed("invalid include value",
-					v2model.Issue{Path: "include", Message: fmt.Sprintf("unknown value %q", strings.TrimSpace(part)), Hint: "allowed: properties, blocks"})
+					enumIssue("include", strings.TrimSpace(part), "an include value", []string{V2IncludeProperties, V2IncludeBlocks},
+						v2model.Issue{Path: "include", Message: fmt.Sprintf("unknown value %q", strings.TrimSpace(part)), Hint: "allowed: properties, blocks"}))
 			}
 		}
 	}
@@ -193,6 +198,10 @@ func restrictionForbidden(objectId string, err error) *v2model.Error {
 // into a loop (surface review M2a). Everything else takes the read
 // classification.
 func mapWriteError(spaceId, objectId string, err error) error {
+	var archived *apicore.ObjectArchivedError
+	if errors.As(err, &archived) {
+		return v2model.ObjectArchived(spaceId, objectId, deletableSbType(archived.SbType), false)
+	}
 	if errors.Is(err, restriction.ErrRestricted) {
 		return restrictionForbidden(objectId, err)
 	}
@@ -211,9 +220,14 @@ func (s *Service) GetObject(ctx context.Context, spaceId, objectId string, q Obj
 	if err != nil {
 		return nil, "", err
 	}
+	// a live read: bounded here, because the reader waits for a loading
+	// space for as long as the request lives
+	if err := s.ensureSpaceLoaded(ctx, spaceId); err != nil {
+		return nil, "", err
+	}
 
 	if plan.markdown {
-		return s.markdownEnvelope(ctx, spaceId, objectId)
+		return s.markdownEnvelope(ctx, spaceId, objectId, !q.noLink)
 	}
 
 	read, err := s.readAddressed(ctx, spaceId, objectId)
@@ -221,6 +235,19 @@ func (s *Service) GetObject(ctx context.Context, spaceId, objectId string, q Obj
 		return nil, "", err
 	}
 	etag := ComputeEtag(read.Heads)
+	// a template names the type it is for as every write resolves it
+	// (templateTargetOf), not by whichever slot a retarget left behind
+	var renderLoss []v2model.Issue
+	if read.Snapshot != nil {
+		if isTemplateObject(read.SbType) {
+			target, err := s.templateTargetOf(spaceId, read.Snapshot.GetDetails(), readTypeKeys(read.Snapshot.GetObjectTypes()))
+			if err != nil {
+				return nil, "", err
+			}
+			renderLoss = templateRenderLoss(read.Snapshot, target)
+			read.Snapshot = withTemplateTarget(read.Snapshot, target)
+		}
+	}
 
 	reads := storeresolver.New(s.store.SpaceIndex(spaceId))
 	if read.SbType == model.SmartBlockType_STType {
@@ -257,11 +284,17 @@ func (s *Service) GetObject(ctx context.Context, spaceId, objectId string, q Obj
 	opts.TableColumnHeaders = true
 	// C11 (M3): a read never fails on content the format can't represent —
 	// unmapped/over-deep blocks degrade to warnings that ride the envelope.
-	var warnings []v2model.Issue
+	warnings := renderLoss
+	spell := func(stored string) string { return stored }
+	if opts.Keys != nil {
+		spell = opts.Keys.PropertySlug
+	}
+	propertyKeys := sortedKeys(read.Snapshot.GetDetails().GetFields())
 	opts.OnWarning = func(iss anyblockjson.Issue) {
 		if readWarningIsNoise(iss) {
 			return
 		}
+		iss.Path = readWarningPath(iss.Path, propertyKeys, spell)
 		warnings = append(warnings, readWarningIssue(iss))
 	}
 
@@ -279,14 +312,53 @@ func (s *Service) GetObject(ctx context.Context, spaceId, objectId string, q Obj
 	if issue, removed := removedTypeWarning(spaceId, vocab, objectTypeKey(read)); removed {
 		warnings = append(warnings, issue)
 	}
+	if pageWidthKind(read.SbType) && fields["layout_width_percent"] == nil {
+		// The backup codec retains widths it cannot express losslessly in
+		// root.fields. REST omits that raw bag. Distinguish its presence
+		// from inheritance on the public read.
+		var root struct {
+			Fields map[string]json.RawMessage `json:"fields"`
+		}
+		if raw := fields["root"]; raw != nil && json.Unmarshal(raw, &root) == nil && root.Fields["width"] != nil {
+			warnings = append(warnings, v2model.Issue{Path: "/layout_width_percent",
+				Message: "This page has a legacy root width that cannot be expressed exactly as a percentage. AnyBlock export preserves the stored value."})
+		} else if key := bundle.RelationKeyLayoutWidth.String(); plan.wantProperties && read.Snapshot.GetDetails().GetFields()[key] != nil {
+			warnings = append(warnings, layoutWidthPropertyIssue(propertiesPointer(spell(key))))
+		}
+	}
 	// a served document matches the schema this API publishes for it
 	trimAPIDocumentEnvelope(fields)
+	if typeWidthKind(read.SbType) {
+		key := bundle.RelationKeyLayoutWidth.String()
+		if read.Snapshot.GetDetails().GetFields()[key] != nil {
+			var settings struct {
+				Width json.RawMessage `json:"layout_width_percent"`
+			}
+			if raw := fields["type_settings"]; raw != nil {
+				if err := json.Unmarshal(raw, &settings); err != nil {
+					return nil, "", fmt.Errorf("decode type settings: %w", err)
+				}
+			}
+			if settings.Width == nil {
+				warnings = append(warnings, v2model.Issue{Path: propertiesPointer(spell(key)),
+					Message: "The type's stored width cannot be expressed exactly as a percentage. Its property preserves the original value."})
+			}
+		}
+	}
 	// the object's discussion (its comment thread) is a chat reached by its
 	// own id; the parent keeps that id in a hidden relation the property
 	// vocabulary never serves, so the read carries it as its own member, on
 	// every shape — it is how a reader learns the thread exists at all
 	if err := setDiscussionMember(fields, read); err != nil {
 		return nil, "", fmt.Errorf("object %s: %w", objectId, err)
+	}
+	// the deep link that opens the object, on every shape like discussion,
+	// and always with full ids: compact ids are for editing through this
+	// API, the link is for a person and the app
+	if !q.noLink {
+		if err := setLinkMember(fields, spaceId, objectId); err != nil {
+			return nil, "", fmt.Errorf("object %s: %w", objectId, err)
+		}
 	}
 
 	// the etag rides the ETag header (handler/object.go), which is where a
@@ -382,7 +454,7 @@ func (s *Service) seedTombstonedTypeProperties(ctx context.Context, spaceId stri
 // warnings. TODO(GO-7383): surface C11 warnings for nodes the markdown export
 // drops once core/converter/md grows a loss channel (APIV2.md §3 build item
 // "md-export loss detector").
-func (s *Service) markdownEnvelope(ctx context.Context, spaceId, objectId string) ([]byte, string, error) {
+func (s *Service) markdownEnvelope(ctx context.Context, spaceId, objectId string, withLink bool) ([]byte, string, error) {
 	// the export loads the tree on its own and fails a deleted one as a
 	// plain string (found live: a 500), so the mark is read first
 	if err := s.ensureNotDeleted(ctx, spaceId, objectId); err != nil {
@@ -407,7 +479,11 @@ func (s *Service) markdownEnvelope(ctx context.Context, spaceId, objectId string
 	if fields["id"], err = rawJSON(objectId); err != nil {
 		return nil, "", err
 	}
-	if typeKey := objectTypeKey(read); typeKey != "" {
+	typeKey := objectTypeKey(read)
+	if isTemplateObject(read.SbType) {
+		typeKey = string(bundle.TypeKeyTemplate) // a template's own type, whatever its first key says
+	}
+	if typeKey != "" {
 		vocab := s.apiKeys(spaceId, storeresolver.New(s.store.SpaceIndex(spaceId)))
 		if fields["type"], err = rawJSON(vocab.TypeSlug(typeKey)); err != nil {
 			return nil, "", err
@@ -423,6 +499,11 @@ func (s *Service) markdownEnvelope(ctx context.Context, spaceId, objectId string
 	}
 	if err := setDiscussionMember(fields, read); err != nil {
 		return nil, "", fmt.Errorf("object %s: %w", objectId, err)
+	}
+	if withLink {
+		if err := setLinkMember(fields, spaceId, objectId); err != nil {
+			return nil, "", fmt.Errorf("object %s: %w", objectId, err)
+		}
 	}
 	if fields["markdown"], err = rawJSON(resp.Result); err != nil {
 		return nil, "", err
@@ -443,6 +524,19 @@ func setDiscussionMember(fields map[string]json.RawMessage, read apicore.ObjectR
 		return err
 	}
 	fields["discussion"] = raw
+	return nil
+}
+
+// setLinkMember adds the `link` envelope member: the app deep link to the
+// object, with the full space id the route resolved and the full object id.
+// Encoded like every REST string; the MCP full tier shows a model the
+// ampersand as itself (wrapper/full).
+func setLinkMember(fields map[string]json.RawMessage, spaceId, objectId string) error {
+	raw, err := rawJSON(objectDeepLink(spaceId, objectId))
+	if err != nil {
+		return err
+	}
+	fields["link"] = raw
 	return nil
 }
 
@@ -726,7 +820,7 @@ func addressableBlocksHint(spaceId, objectId string) v2model.Hint {
 //
 
 // ListObjects returns minimal rows (id, name, type + requested fields) for
-// the space's objects, newest-modified first.
+// the space's objects, newest-modified first, ties by id.
 func (s *Service) ListObjects(ctx context.Context, spaceId string, fields []string, offset, limit int) ([]v2model.ObjectRow, int, bool, error) {
 	if err := s.ensureSpace(ctx, spaceId); err != nil {
 		return nil, 0, false, err
@@ -753,11 +847,11 @@ func (s *Service) ListObjects(ctx context.Context, spaceId string, fields []stri
 				Value:       domain.Bool(true),
 			},
 		},
-		Sorts: []database.SortRequest{{
+		Sorts: database.WithIdTieBreak([]database.SortRequest{{
 			RelationKey: bundle.RelationKeyLastModifiedDate,
 			Type:        model.BlockContentDataviewSort_Desc,
 			IncludeTime: true,
-		}},
+		}}),
 		Offset: offset,
 		Limit:  limit + 1, // one extra record detects has_more without a second scan
 	})

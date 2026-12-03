@@ -80,6 +80,18 @@ func New(ctx context.Context, id string, db anystore.DB, handlers ...Handler) (s
 	return
 }
 
+// ChangeAttribution is what a store change says about its own authoring,
+// beyond who signed it: the per-change attributes read from pb.StoreChange.
+// It travels as one value from the two places a change set is built (a local
+// push and a replayed/received tree change) to every handler, so a new
+// attribute is a member here plus its fill at those two sites.
+type ChangeAttribution struct {
+	// IntegrationName is pb.StoreChange.IntegrationName: the RAW name of
+	// the local-API app whose request authored the change, "" for a change
+	// made in an Anytype app.
+	IntegrationName string
+}
+
 type ChangeSet struct {
 	Id        string
 	Order     string
@@ -87,6 +99,7 @@ type ChangeSet struct {
 	AclHeadId string
 	Changes   []*pb.StoreChangeContent
 	Timestamp int64
+	ChangeAttribution
 }
 
 type Change struct {
@@ -96,6 +109,7 @@ type Change struct {
 	AclHeadId string
 	Change    *pb.StoreChangeContent
 	Timestamp int64
+	ChangeAttribution
 }
 
 type StoreState struct {
@@ -153,6 +167,35 @@ func ResetReplayState(ctx context.Context, db anystore.DB, objectId string) erro
 	return err
 }
 
+// NotFullyReplayed returns the objects among ids whose store has never replayed their complete
+// change tree: no metadata (a new or reset database, a reindex that cleaned it) or metadata
+// without the fully-replayed mark. The next open of such an object replays its tree from the root.
+func NotFullyReplayed(ctx context.Context, db anystore.DB, ids []string) ([]string, error) {
+	meta, err := db.OpenCollection(ctx, CollMeta)
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
+		return ids, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open meta collection: %w", err)
+	}
+	// not closed: the handle is shared with the store states that use the collection
+	var pending []string
+	for _, id := range ids {
+		doc, err := meta.FindId(ctx, id)
+		if errors.Is(err, anystore.ErrDocNotFound) {
+			pending = append(pending, id)
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read meta of %s: %w", id, err)
+		}
+		if !doc.Value().GetBool(replayedKey) {
+			pending = append(pending, id)
+		}
+	}
+	return pending, nil
+}
+
 func (ss *StoreState) NewTx(ctx context.Context) (*StoreStateTx, error) {
 	tx, err := ss.db.WriteTx(ctx)
 	if err != nil {
@@ -198,7 +241,9 @@ func (ss *StoreState) applyChangeSet(ctx context.Context, set ChangeSet, returnA
 			Change:    ch,
 			Creator:   set.Creator,
 			AclHeadId: set.AclHeadId,
-			Timestamp: set.Timestamp,
+			// the whole attribution, so a new member needs no change here
+			ChangeAttribution: set.ChangeAttribution,
+			Timestamp:         set.Timestamp,
 		})
 		if applyErr == nil || errors.Is(applyErr, ErrIgnore) {
 			continue

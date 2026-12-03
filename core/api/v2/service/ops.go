@@ -25,7 +25,7 @@ import (
 
 // v2OpNames is the closed op set, in documentation order.
 var v2OpNames = []string{
-	"set_properties", "set_type", "update_block", "replace_subtree",
+	"set_properties", "set_layout_width", "set_type", "update_block", "replace_subtree",
 	"insert_blocks", "move_block", "delete_block", "replace_text", "set_cell",
 	"update_view", "insert_view", "move_view", "delete_view",
 	"add_items", "remove_items",
@@ -62,21 +62,22 @@ var v2OpNames = []string{
 // editor's own (basic.SetObjectTypesInState), the same one the app runs,
 // and the editor re-checks its restrictions under the lock.
 var v2OpEditNeeds = map[string]apicore.EditNeeds{
-	"set_properties":  {Details: true},
-	"set_type":        {TypeChange: true},
-	"update_block":    {Blocks: true},
-	"replace_subtree": {Blocks: true},
-	"insert_blocks":   {Blocks: true},
-	"move_block":      {Blocks: true},
-	"delete_block":    {Blocks: true},
-	"replace_text":    {Blocks: true},
-	"set_cell":        {Blocks: true},
-	"update_view":     {},
-	"insert_view":     {},
-	"move_view":       {},
-	"delete_view":     {},
-	"add_items":       {},
-	"remove_items":    {},
+	"set_properties":   {Details: true},
+	"set_layout_width": {Details: true}, // desktop checks Details before offering the resize action
+	"set_type":         {TypeChange: true},
+	"update_block":     {Blocks: true},
+	"replace_subtree":  {Blocks: true},
+	"insert_blocks":    {Blocks: true},
+	"move_block":       {Blocks: true},
+	"delete_block":     {Blocks: true},
+	"replace_text":     {Blocks: true},
+	"set_cell":         {Blocks: true},
+	"update_view":      {},
+	"insert_view":      {},
+	"move_view":        {},
+	"delete_view":      {},
+	"add_items":        {},
+	"remove_items":     {},
 }
 
 // editNeedsForOps unions the restriction axes a batch touches and refuses the
@@ -163,13 +164,14 @@ var v2NewContentOps = map[string]bool{
 // view valid in place. Unknown op names never reach a rebuild — the batch
 // fails at dispatch first.
 var v2OpRebuildsView = map[string]bool{
-	"set_properties":  true,
-	"set_type":        true,
-	"update_block":    true,
-	"replace_subtree": true,
-	"insert_blocks":   true,
-	"move_block":      true,
-	"delete_block":    true,
+	"set_properties":   true,
+	"set_layout_width": true,
+	"set_type":         true,
+	"update_block":     true,
+	"replace_subtree":  true,
+	"insert_blocks":    true,
+	"move_block":       true,
+	"delete_block":     true,
 	// replace_text maintains the view in place (stateops.go textEdited): it
 	// changes exactly one exported field of one block, and it writes the
 	// canonical rendering a re-marshal would emit. It is also the one op that
@@ -301,6 +303,25 @@ func (d *v2EditDoc) localIds() []string {
 	return ids
 }
 
+// localBlockIds is localIds without the view ids: the ids a merge into a
+// template can remint, which renames blocks only.
+func (d *v2EditDoc) localBlockIds() map[string]bool {
+	ids := map[string]bool{}
+	for i, b := range d.blocks {
+		// the visitor never fails, so a walk error leaves this block's ids
+		// out and nothing else
+		if err := walkPayloadIdSlots(b, fmt.Sprintf("blocks[%d]", i), func(slot payloadIdSlot) error {
+			if id := blockId(slot.m); id != "" && !slot.view {
+				ids[id] = true
+			}
+			return nil
+		}); err != nil {
+			continue
+		}
+	}
+	return ids
+}
+
 // subtreeEnd returns the index just past block i's contiguous descendant run.
 func (d *v2EditDoc) subtreeEnd(i int) int {
 	base := blockIndent(d.blocks[i])
@@ -313,11 +334,21 @@ func (d *v2EditDoc) subtreeEnd(i int) int {
 
 // docType returns the envelope type key.
 func (d *v2EditDoc) docType() string {
-	var t string
-	if raw, ok := d.fields["type"]; ok {
-		_ = json.Unmarshal(raw, &t)
+	return envelopeString(d.fields, "type")
+}
+
+// envelopeString returns one string member of a parsed envelope (`type`,
+// `kind`), empty when it is absent or not a string.
+func envelopeString(fields map[string]json.RawMessage, member string) string {
+	raw, ok := fields[member]
+	if !ok {
+		return ""
 	}
-	return t
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "" // not a string: the document's own validation owns that verdict
+	}
+	return s
 }
 
 //
@@ -338,8 +369,9 @@ type opSetProperties struct {
 	// Add/Remove are the per-key list edits (v0.3.5): append entries to /
 	// delete entries from a list-shaped property without rewriting the whole
 	// array. Values are arrays of entries (option names or object/file ids).
-	Add    map[string]json.RawMessage `json:"add"`
-	Remove map[string]json.RawMessage `json:"remove"`
+	Add                map[string]json.RawMessage `json:"add"`
+	Remove             map[string]json.RawMessage `json:"remove"`
+	LayoutWidthPercent json.RawMessage            `json:"layout_width_percent"`
 }
 
 // opUpdateBlock addresses its block through EITHER Id or Match. Match is an
@@ -482,6 +514,21 @@ type opItems struct {
 	Items []string `json:"items"`
 }
 
+// opMemberPath appends a member to an op's path in that path's own syntax:
+// a JSON Pointer (/ops/0, the type channel) takes escaped "/" tokens, an op
+// path (ops[0], the object channel) takes dotted members. A decoder field
+// path is dotted ("options.0.name").
+func opMemberPath(opPath, field string) string {
+	if !strings.HasPrefix(opPath, "/") {
+		return opPath + "." + field
+	}
+	tokens := strings.Split(field, ".")
+	for i, token := range tokens {
+		tokens[i] = v2model.PointerToken(token)
+	}
+	return opPath + "/" + strings.Join(tokens, "/")
+}
+
 // decodeStrictOp decodes one op body into its typed struct, rejecting
 // unknown fields with a schema pointer. An unknown field is refused by name
 // with the members the op does take, so the caller can fix the call without
@@ -493,14 +540,14 @@ func decodeStrictOp(raw json.RawMessage, opName, opPath string, v any) error {
 		issue := v2model.Issue{Path: opPath, Message: err.Error()}
 		var typeErr *json.UnmarshalTypeError
 		if errors.As(err, &typeErr) && typeErr.Field != "" {
-			issue.Path = opPath + "." + typeErr.Field
+			issue.Path = opMemberPath(opPath, typeErr.Field)
 			issue.Message = fmt.Sprintf("%q is %s, not %s", typeErr.Field, jsonKindOf(typeErr.Type), withArticle(typeErr.Value))
 			if hint, ok := opFieldHints[opName+"."+typeErr.Field]; ok {
 				return v2model.ValidationFailed(fmt.Sprintf("invalid %s op", opName),
 					issue.Hintf("%s; %s for the op's schema and example", hint, v2model.RefGetOpSchema(opName)))
 			}
 		} else if field, ok := unknownJSONField(err); ok {
-			issue.Path = opPath + "." + field
+			issue.Path = opMemberPath(opPath, field)
 			issue.Message = fmt.Sprintf("unknown key %q — %s takes %s", field, opName, strings.Join(opMembers(v), ", "))
 			if hint, ok := opFieldHints[opName+"."+field]; ok {
 				return v2model.ValidationFailed(fmt.Sprintf("invalid %s op", opName),

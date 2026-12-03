@@ -30,7 +30,7 @@ citation is one nothing in the tree pins yet.
 | C7 | Every object read returns **`etag`** (short opaque token, ≤8 chars, derived from tree heads — NOT the object's `revision` property, which stays in `properties`) plus an `ETag` header. Mutations accept **`If-Match` header only** (the AnyBlock body has no envelope slot for it). **Advisory by default**: without `If-Match`, ops apply last-write-wins and `diff_stats` reports the outcome; with it, mismatch → 409 `etag_mismatch` carrying the current etag. Note: the etag advances on background sync, not only on agent edits — strict If-Match will 409 on sync noise; block-scoped preconditions are the deferred v2.x refinement. Derivation and comparison: §1.2. Two surfaces are exempt and say so at their router, service and handler: **chat** (Phase 6) and **spaces** (Phase 7). | R2; optimistic concurrency (§3.2) |
 | C8 | `Idempotency-Key` honored on all mutations (POST, PATCH, DELETE) and on the data-free `POST /validate` read; replay with the same key returns the stored result; same key with a different request → 409 `idempotency_conflict`. Response always returns created ids where the operation creates them. Scope, identity and the multipart carve-out: §1.2. | agent auto-retry (§3.7); R15 |
 | C9 | `?dry_run=true` on every mutation → would-be diff summary + issues, nothing committed. The response's `dry_run` echo is spelled exactly like the query parameter it answers. | highest-leverage affordance (§3.7) |
-| C10 | Pagination on **every** list surface — objects, search, and the discovery lists (types, properties, **options**): default `limit=25`, `has_more`, truncation messages steer ("312 matches — narrow with filter…"). Options lists take a `prefix=` filter (tag-like properties can hold thousands of options). An out-of-range `limit` is refused in the C6 envelope like any other v2 refusal. | Linear/AXI (§3.4, §3.7); R-minor |
+| C10 | Pagination on **every** list surface — objects, search, and the discovery lists (types, properties, **options**): default `limit=25`, `has_more`, truncation messages steer ("312 matches — narrow with filter…"). Options lists take a `prefix=` filter (tag-like properties can hold thousands of options). An out-of-range `limit` is refused in the C6 envelope like any other v2 refusal. **Every offset-paged list has one total order**: rows that tie on the list's sorts are ordered by object id (option id for options), so over an unchanged result set an `offset` walk at any page size serves each row exactly once. A row added, removed or edited between two pages can still shift the rows after it. The store queries end their sorts with the raw object id (`database.WithIdTieBreak`), in the last sort's direction, ascending after a relevance sort (see the full-text exception below). The append is skipped only when the sorts already hold that raw id, a mark no request can set. An `id` sort orders by id in store-served reads. Without it the store broke ties one way through an index scan and the other way through an in-memory sort, and picked between them by `offset+limit` (GO-7612). Global search merges its per-space cuts on the sort keys each space's store cut them by, keeping each cut's order, and takes a maximum starting offset of 2000: a page whose next offset passes it steers to the space search. **Full-text exception:** only the best 100 matches are ordered by the requested sorts and the relevance boosts; the rest follow by relevance, ties by id. Space search counts those 100 among the candidate matches, global search among the merged rows. Exactly-once holds over the candidate set, at most 2000 docs: a score tie at the budget cut is settled by widening the budget up to that limit, and a tie past it is cut where the index cuts it. Relevance includes a recency boost that moves with the clock, so a full-text walk that crosses an hour can shift rows. | Linear/AXI (§3.4, §3.7); R-minor |
 | C11 | Reads never fail on unknown *content*; anything a representation cannot express is listed in `warnings` (array of the C6 issue shape, warning-grade). Writes never pass through a lossy representation — enforced as a precondition on **every** PATCH (§1.3). | ADF disaster (§3.3) |
 | C12 | Every endpoint documents **one worked example + its JSON Schema**, embedded in OpenAPI and fetchable (§5 discovery). | examples 72→90% (§3.4) |
 | C13 | **Every schema served by discovery for generation purposes — ops, creates, properties, types, the filter string — is strict-mode-compatible**: non-recursive, `additionalProperties: false`, bounded, within vendor complexity caps. Known exception: the structured `filters` array is recursive (SPEC §12 filterNode) and therefore **not constrained-decodable** — documented as such; small models are steered to the `filter` string. | the format's own premise (Addendum A.1); R8 |
@@ -88,6 +88,15 @@ citation is one nothing in the tree pins yet.
   requests with the same key block on the in-flight reservation and then
   replay rather than double-executing. The store is an in-process bounded
   LRU with no persistence across restart.
+- **A lost reply on the MCP full tier.** The full tier mints a fresh key for
+  every tool call; only its own transport retries reuse it. A tool call
+  repeated after a lost reply is therefore a new request, and repeating a
+  create makes a second object or space. Its instructions say to check
+  (list or get) before repeating a write whose reply was lost, and
+  `create_space` states the rules: a retry with the same key and body
+  replays, the same key with another body is `409 idempotency_conflict`, and
+  a tool caller checks `list_spaces` before repeating a call whose outcome is
+  unknown.
 - **Multipart carve-out.** For a streamed multipart body the identity is a
   bounded **64 KiB prefix plus the declared `Content-Length`**, with the
   remainder streaming straight through to the handler, so a keyed upload
@@ -209,7 +218,69 @@ citation is one nothing in the tree pins yet.
   destination that expansion would push past what the renderer can write
   back. One expander serves a whole request, so a document with many links to
   one space reads the space census once
-  (`core/api/v2/service/spacelinks.go:96`).
+  (`core/api/v2/service/spacelinks.go:356`).
+- **A same-space deep link in new content is stored as an object link**
+  (decided 2026-12-01, eval trap T1). In new content, that is a create's
+  document (the document form and the shortcut's `markdown`) and an
+  `insert_blocks` run (`markdown` or `blocks`), a Link whose destination is
+  exactly `anytype://object?objectId=<id>&spaceId=<ref>`, in either order,
+  two non-empty parameters with one value each and nothing else (no `cid`,
+  `key` or `messageId`, no repeated or empty parameter, no fragment, a
+  destination that parses as a URL), with `<ref>` naming the request's own
+  space, short or full, by the request's one lookup, is stored as the
+  Object mark the editor makes when a person links text to an object. Only
+  Object and Mention marks feed the object's `links` and the target's
+  backlinks, and this is the link a `format=md` read and a desktop copy of a
+  private space's object spell, so storing it as a URL dropped the relation
+  the caller meant. It is not a guess: the codec refuses the second
+  parameter because it has bytes only, while the API has the space as a
+  resolved fact of the route; the codec's grammar is unchanged. The target
+  goes through the importer's own reference rebuilding, as a one-parameter
+  link does (`participant-<identity>`, `type-<key>`). Every link new content
+  keeps or converts must render back, judged by the codec's own checked
+  renderer: the Object mark when it renders and overlaps no other Object
+  mark (the codec merges or truncates two overlapping marks of a kind);
+  otherwise the Link, with a warning that names the backlink not made, when
+  the Link renders; otherwise the write is refused, before a create mints any
+  option or property. Every other shape stays a Link: another space, an
+  unresolved or ambiguous reference. **A document copied from a read
+  converts too** (decided with the user): a read that holds same-space
+  two-parameter URL marks, a desktop "paste as link" for instance, and is
+  posted back as a create stores them as object links, so the copy links
+  objects its source did not, and those objects gain backlinks. **Edits of
+  existing blocks do not convert** (`update_block`, `set_cell`,
+  `replace_subtree`, `replace_text`): they expand short space references and
+  keep every mark's kind, as before; the eval runs wrote these links only in
+  creates and inserted runs. Chat messages expand only. Existing URL marks
+  are not migrated. The API's `format=md` read builds every object link with
+  the one deep-link builder (`core/domain/deeplink.go`), links a target the
+  store does not hold by its id, so an unsynced target keeps its
+  destination, and places marks by their UTF-16 ranges
+  (`core/api/v2/service/spacelinks.go`, `core/converter/md/md.go`).
+- **Object creates and object reads serve `link`**, the deep link that opens
+  the object in the app: `anytype://object?objectId=<id>&spaceId=<id>`, both
+  ids FULL under every `?ids=` shape, since it is handed to a person or
+  another interface and a short reference opens nothing there. It is how a
+  caller meets the rule above without assembling a link by hand. The create
+  receipt of an object, collection, query or template carries it on a real
+  run; a dry run creates nothing and carries no `link` member at all.
+  `get_object` carries it on every shape, `format=md` included, as an
+  envelope member beside `discussion`, declared x-output-only in the served
+  schema. The read-only members (`link`, `discussion`) are dropped before a
+  create chooses its body form, and `validate` ignores them and a read's
+  `warnings` (its served schema declares all three), so an untouched read,
+  warnings included, writes back and validates; a body that names a root
+  member twice is validated as sent, so the duplicate is reported. `link`
+  and `discussion` are API envelope members outside the AnyBlock schema: a
+  client that validates a read against the closed schema its `$schema`
+  names rejects them, as it already rejected `discussion`. A type read, a type create and search rows
+  do not carry it. The member is a destination for another interface, not a
+  second spelling of `id`, which is why it does not break one concept, one
+  slot. REST encodes it like any JSON string; the MCP full tier shows the
+  model a body's HTML-safety escapes as the characters they stand for, so
+  the text a model copies spells its `&` as itself
+  (`core/api/v2/service/object.go`, `core/api/v2/service/create.go`,
+  `core/api/wrapper/full/modeltext.go`).
 
 ### 1.5 Authorization — key scope and space grants
 
@@ -337,9 +408,32 @@ refuses several as `ambiguous_input`; and only last the **display name** and
 its fold, on the same one-or-refuse rule. The format's own chain underneath
 (`pkg/lib/anyblockjson/storeresolver/keyvocab.go:495`) has the same order but
 degrades to the verbatim term wherever v2 would refuse — it never guesses
-either. Ambiguity at any step lists every holder by stored key and id (the
-addresses that always resolve) and never picks by store order; a full miss
-falls to the unknown-key refusal with did-you-mean (§1.3). The chain is wired
+either. Ambiguity at any step lists every holder by id and by an address
+verified to resolve back to it: the key the listings serve it under (its
+slug, or its stored key when the slug is shared or shadowed), else its
+stored key, marked as such. A retry with the address shown reaches that
+holder; renaming is not offered, since a slug is frozen at mint. Holders are listed in order of stored key and then id, and it never
+picks by store order; a full miss
+falls to the unknown-key refusal with did-you-mean (§1.3). The one tie-break
+is the object's type: of several holders, the single one the type lists wins
+(`core/api/v2/service/keys.go:243`). A template is scoped by the type it is
+for, because the type `template` lists none of its properties. So a spelling
+the target lists wins on a template even when it is also the display name of
+a template-owned property (`Template's Type` is `targetObjectType`); the
+exact stored key still addresses that one. A template whose target is
+unknown, or has no live row in the space, keeps its own type
+(`core/api/v2/service/refs.go:705`). A view filter or sort key is settled by
+the type the view's query source names instead (except a display name two
+properties share in a structured view filter, which the codec refuses
+before that scope applies, `core/api/v2/service/viewops.go:623`), as it
+stands at that op
+(a `setOf` edit earlier in the batch moves it), and after a `set_type` the
+batch's later ops are settled by the new type: for a built-in the batch
+installs, by its bundled and default featured properties. The install also
+lists the default recommended and hidden ones, which a dry run and the
+create-missing pre-pass do not see yet (a known gap). The create-missing pre-pass
+uses the same scopes in the same op order as the apply, so it never creates
+an option on another property (`core/api/v2/service/resolver.go:459`). The chain is wired
 into route params, search and set type scopes, document creates,
 `set_properties` keys and the option pre-resolution pass, so one spelling
 works at every level and no channel keeps a private resolution.
@@ -394,6 +488,18 @@ key-addressed routes, did-you-mean candidate lists, existence guards), and it
 with a fresh identity, and DELETE of an already-deleted type or property is a
 404, not a second archive (`core/api/v2/service/keys.go:56`). What a corpse
 still does to a **write** is §2's key-acceptance rules.
+
+**System types and properties cannot be deleted.** DELETE of one of heart's
+system types or properties (`bundle.SystemTypes`, `bundle.SystemRelations`,
+such as `page` or `name`) is a 403 `forbidden` on the dry run and the real
+run alike: heart restricts their deletion, and its archive skips them while
+still answering success. Other bundled types and properties, such as `task`,
+delete like custom ones. A type or property already in the Bin is the
+documented 404 on both runs, read from the Bin itself before anything is
+done, since the index row that resolves it as live trails the archive; a dry
+run of a space still loading answers from the index instead
+(`core/api/v2/service/schema_write.go`, `systemSchemaRefusal` and
+`refuseSchemaInBin`).
 
 **Option listings exclude removed options**: an option belonging to an
 uninstalled property or removed on its own never appears in
@@ -542,7 +648,7 @@ GET /v2/spaces/{space_id}/properties/{key}/options    # option names (+color), p
 
 ```
 POST /v2/spaces/{space_id}/objects       # body: AnyBlock document (ids optional — id-less input, SPEC §9)
-                                        # or shortcut {type, name, properties, markdown}
+                                        # or shortcut {type, name, icon, properties, markdown, layout_width_percent}
 POST /v2/spaces/{space_id}/types         # kind:"objectType" doc — typeProperties creates missing properties
 POST /v2/spaces/{space_id}/properties    # {key?, name, format, options?:[{name,color?}]}
 POST /v2/spaces/{space_id}/queries       # {name, type, filters|filter, sorts?, views?}
@@ -554,8 +660,39 @@ PATCH/DELETE /v2/spaces/{space_id}/types/{type}        # update (type doc semant
 PATCH/DELETE /v2/spaces/{space_id}/properties/{key}    # update / archive
 ```
 
-- `POST /objects` body discriminator (R7): presence of `version` or
-  `blocks` ⇒ full AnyBlock document; otherwise the shortcut shape.
+- `POST /objects` body discriminator (R7): a member only the document
+  form takes (`blocks`, `kind`, `cover`, `collection_items`, `query_source`,
+  `template_for`, `formatVersion`/`version`, …) ⇒ full AnyBlock document;
+  otherwise the shortcut shape. The shortcut takes `type` (required),
+  `name`, `icon`, `properties`, `markdown` and `layout_width_percent`.
+  `template` is a create directive both forms take, lifted off the body
+  before the discriminator runs. Two bodies with no document-only member
+  still take the document path, because the shortcut cannot read them as
+  they always were: one with `icon` and neither `name` nor `markdown` (a
+  typed body of properties and an icon keeps the document's normalization
+  and duplicate-member checks), and one with `layout_width_percent` and no
+  `type`, `name` or `markdown` (the document defaults its type to page). A
+  body of `properties` alone stays with the shortcut and is refused at
+  `/type`. A body carrying `name` or `markdown` beside a document-only
+  member is refused at each such member. Every issue carries the same
+  shortcut repair, which drops every member the shortcut does not take (at
+  most eight names within a small byte budget, a long name cut, the rest
+  counted, so a pasted key is never copied into the refusal) and adds
+  `type` when absent, and
+  says where the document form takes the name (`properties.name`) and the
+  markdown (`blocks`). A read's `etag` and `warnings`, which neither form
+  declares, are dropped before the form is chosen, so both forms take them
+  alike; `discussion` is the document's member and picks that form, whose
+  normalization drops it. A declared version marker the reader cannot read
+  is the verdict before any other refusal on this endpoint, judged on its
+  own so that no other fault in the body hides it (`formatVersion` when the
+  body has one, the legacy `version` otherwise; a marker the body repeats
+  is refused as a duplicate): `version_unsupported`
+  for a newer `formatVersion`, the format's refusal at `/formatVersion` for
+  an older one, with a re-export rather than a relabel as the repair, and
+  its re-export refusal at `/version` for the legacy draft marker
+  `version: 1` (`core/api/v2/service/create.go`, `picksDocumentForm`,
+  `mixedCreateFormError`, `formatVersionVerdict`).
 - **`POST /files` is load-bearing**, not an extra: file/image/video/pdf
   blocks and `iconImage` carry file object ids an agent cannot otherwise
   obtain (R11).
@@ -604,7 +741,38 @@ PATCH/DELETE /v2/spaces/{space_id}/properties/{key}    # update / archive
   and created as another (`core/api/v2/service/create.go:934`).
 - **Templates**: no create-from-body RPC exists; `POST /templates` targets
   the generic AnyBlock create path (Template kind + `templateFor`), which the
-  importer already supports (R-note).
+  importer already supports (R-note). A template's type is `template` on
+  both endpoints: `kind: "template"` beside any other type is refused at
+  `/type` before a property name resolves, because the creator would build
+  an object of that other type (`core/api/v2/service/keys.go:1396`).
+- **A value on a property the type does not list is stored and warned
+  about**, on create and on `set_properties`, once, when the object first
+  takes the key. `name`, the system query keys and hidden built-in
+  properties never warn (`core/api/v2/service/refs.go:674`). A template is
+  judged against the type it is for, the one whose objects take its values,
+  never against the type `template`, and the warning names that target. The
+  warning names the type in the request's vocabulary: its display name under
+  `?keys=name`, its slug otherwise, and its display name when a slug
+  collision would expose the stored key. On a dry run it says what the write
+  would do. The type judged against is found by its exact stored key and
+  must be live. A
+  template whose target is unknown, or has no live row in the space, gets no
+  such warning, and neither does a property list that cannot be read
+  (`core/api/v2/service/refs.go:692`).
+- **A template's target is one identity.** It is the `targetObjectType`
+  detail, which heart's own template application reads and a retarget
+  moves; the second type key counts only when that detail is absent. A
+  detail naming no type row this space holds is an unknown target, and its
+  stale second key is not served. GET serves the target as `template_for`
+  under the type `template`, and name scope, off-type warnings, a create's
+  `template` check and the template listing use the same type. A retarget
+  written through `set_properties` is stored as one id, as heart reads it
+  (a second distinct id is refused), and moves the scope of the batch's
+  later ops. A template is known by its object's kind, never by the first
+  type key the index carries. A PATCH whose object changed type or target
+  between its read and the object lock is refused with `etag_mismatch` so
+  the caller retries, and a committing `set_properties` mints no option
+  under the lock (`core/api/v2/service/templates.go:247`).
 - **Every side effect a write creates** — properties and options, real on a
   live run and would-be on a dry run — is reported under `created` in the
   response, each option named once however many ops resolved it
@@ -634,13 +802,21 @@ listing route (`core/api/v2/service/refs.go:424`).
 consent**, and never as a side effect of a name that matches nothing: without
 `?create_missing_options=true` an unmatched option name is **refused, not
 created** (the gate defaults off and is group-wide,
-`core/api/v2/middleware.go:358`). Options can be created in three places —
+`core/api/v2/middleware.go:358`). Options can be created in three places:
 with the property through `POST /properties`, implicitly while writing a
 value, and by declaring them on a property definition in a type write
-(`POST`/`PATCH /types` and the type op channel), which reaches only a
-property that already exists and refuses one the same request is minting
-(`core/api/v2/service/typeoptions.go:76`). `PATCH /properties/{key}` takes
-only `name`, and there is no options route on a property.
+(`POST`/`PATCH /types` and the type op channel). Options declared with a
+property the same request creates are part of its definition and need no
+consent; that property needs `format` `select` or `multi_select`, since
+without one it would be text. A name is an option's address, so a property
+holds each name once: a request that declares one name twice for a property
+is refused, naming where it was declared first, and a value naming an
+existing option resolves to it (`core/api/v2/service/typeoptions.go`). An
+option the API creates gets its `orderId` at creation, after the property's
+greatest one, in the order the request listed the options; no existing
+option is reordered (`core/api/v2/service/optionorder.go`).
+`PATCH /properties/{key}` takes only `name`, and there is no options route
+on a property.
 
 #### Key acceptance on the write channels
 
@@ -729,6 +905,20 @@ is §1.6.
   **absent**, not as `none`, so a schema-generated body carrying every member
   it can see cannot quietly switch a type's default template off
   (`core/api/v2/service/create.go:152`).
+- **A body is a choice of content.** With no `template` member, the type's
+  `default_template` applies only to a create that sends no body: a create
+  that sends non-empty `markdown` (a title-only body that becomes the name
+  included) or a non-empty `blocks` array starts from that body alone,
+  because the default is where an object the caller left empty starts, and
+  stacked under a written body it added sections the body then repeated. An
+  empty `blocks` array is no body, so the default applies; send `none` to
+  start from nothing. A template the request names still applies under the
+  body: a caller that wants the type's default with a body (its blocks, or
+  the property values it sets, such as a starting stage) names it, by the id
+  `GET /templates?type=` marks `default`. This deliberately differs from the
+  desktop's convert-to-object, which stacks the type's default under the
+  moved blocks (`core/api/v2/service/create.go`, `createFromDocument`
+  step 2a).
 - **Who chose the template decides what a failure means.** A template the
   CALLER named that cannot be applied — unknown, deleted, not a template, or
   a template of another type — is a refusal addressed at `/template`. A TYPE
@@ -744,8 +934,9 @@ is §1.6.
   template's own block contribution counted before layout conversion and
   excluding the header every object carries; it is **absent** (not zero) on a
   dry run, which never builds the template. `combined` says this request sent
-  blocks of its own, which follow the template's, and rides dry runs because
-  it is knowable from the request alone (`core/api/v2/model/model.go:427`).
+  blocks of its own, which follow the template's (only a template the
+  request named can combine with a body now), and rides dry runs because it
+  is knowable from the request alone (`core/api/v2/model/model.go:427`).
 - **Templates apply to `POST /objects` only.** `POST /queries` and
   `POST /collections` compose their document server-side around a generated
   dataview, so a template's blocks would blend two structures nobody asked to
@@ -754,7 +945,12 @@ is §1.6.
   and the caller's document is merged on top — its blocks after, its relation
   links, its collection items, its root attributes winning — and any caller
   block whose id the template state already holds is reminted, references and
-  table cells included (`core/api/objectcreateadapter.go:111`).
+  table cells included. An icon the request sends replaces the template's
+  whole: the icon details are one choice, so the template's are set or
+  cleared to the request's rather than merged key by key, where a template's
+  named icon would outrank the request's emoji
+  (`core/api/objectcreateadapter.go`, `mergeDocumentIntoTemplate`,
+  `replaceTemplateIcon`).
 - **`GET /templates` is the read half of the collection `POST /templates`
   writes to**, since search excludes templates from every result by design.
   `?type=` narrows to one type's templates — including a built-in type the
@@ -763,7 +959,7 @@ is §1.6.
   starts from is visible where the templates are. The listing excludes
   uninstalled and hidden rows: offering an id the create path then refuses is
   the same broken loop pointing the other way
-  (`core/api/v2/service/templates.go:279`).
+  (`core/api/v2/service/templates.go:509`).
 - **A type's `default_template` is stored as a one-element list**, which is
   the spelling clients read, and is read back from either spelling.
   `PATCH /types/{type}` with `default_template: ""` clears it — the repair
@@ -819,6 +1015,32 @@ holds returns the existing object with its existing name — `name` in the
 result is how a caller detects that — and the embedded file block keeps the
 source-derived filename regardless (`core/api/v2/service/file.go:29`).
 
+**An upload reports the storage quota with its own file counted** (`storage`,
+the same block as the sync read below) and a per-file `over_limit` verdict:
+whether the uploader, taking the waiting files oldest first, will refuse
+this one. It is present whenever it could be judged, so `false` is served,
+and `note` says who can fix a `true`. The quota and the waiting files are
+read BEFORE the upload: read after, a fast upload could already be in the
+usage and still read as waiting in the store, and count twice. Bytes the
+space already backed up (the result is an existing, synced file) need no
+room; an existing file refused earlier needs room like a new one, since it
+uploads once there is; in a one-to-one space the other member's existing
+file is billed to them, so it gets no verdict. A multipart dry run gives the
+verdict from the staged size, judging the bytes as new; a URL dry run
+reports the quota only, the size being unknown until the fetch. Uploads in
+flight to the same space count against each other: each registers before
+its RPC and takes the ones registered before it, BEFORE reading the store,
+so one that finishes meanwhile is in the store or still listed, never in
+neither; they are read as they stand when the verdict is made, so one of the
+same bytes that resolved to this very file is counted once
+(`uploadsInFlight`). While one ahead is a url upload of unknown size, a file
+that would fit gets no verdict: that upload may yet take the room. Bytes the
+node already confirmed (a re-upload returning a file the store still reads
+as syncing) need no room. A report that
+cannot be made (local-only, no quota reported yet) is left out, never an
+error: the upload itself succeeded (`core/api/v2/service/syncstatus.go`,
+`addUploadStorage`). A dry run's result has no `id`: it stores nothing.
+
 #### Archiving, restoring and deleting
 
 - **`DELETE /objects/{object_id}` archives any user content the grant can
@@ -837,9 +1059,10 @@ source-derived filename regardless (`core/api/v2/service/file.go:29`).
   tree's signed root is this account AND the first content change carries
   this account's identity together with the caller's app name, compared
   EXACTLY as raw text. Details are never consulted. It **fails closed** — no
-  recorded app name, a nameless caller, a provenance read error or a
-  missing provenance dependency all refuse with 403
-  `not_created_by_this_key` — so objects created in the app, by import, by
+  recorded app name or a nameless caller refuse with 403
+  `not_created_by_this_key`, and a provenance read error or a missing
+  provenance dependency refuse with 500 `internal_error`, which a retry can
+  clear — so objects created in the app, by import, by
   another member, or before provenance existed can only be archived through
   the API. More rules keep a hard delete from destroying another member's
   work or breaking other objects: a change signed by another space member
@@ -900,8 +1123,8 @@ more of it.
 { "ops": [
     { "op": "set_properties", "set": { "status": ["Done"] }, "unset": ["oldKey"] },
     { "op": "update_block",   "id": "b5", "set": { "checked": true } },
-    { "op": "replace_subtree","id": "b7", "blocks": [ { "type": "bulletedListItem", "text": "a" },
-                                                     { "indent": 1, "type": "paragraph", "text": "b" } ] },
+    { "op": "replace_subtree","id": "b7", "blocks": [ { "type": "bulleted_list_item", "text": "a" },
+                                                     { "relative_indent": 1, "type": "paragraph", "text": "b" } ] },
     { "op": "insert_blocks",  "after": "b3", "blocks": [ { "type": "checkbox", "text": "todo" } ] },
     { "op": "move_block",     "id": "b9", "inside": "b2", "position": "last" },
     { "op": "delete_block",   "id": "b4", "recursive": true }
@@ -920,13 +1143,20 @@ with no positional/index/offset addressing anywhere (§3.1–3.2). It is:
   explicit `null` clears a field. The op for checkbox toggles, color/align
   changes, language switches, retypes and text rewrites alike.
   `replace_subtree` swaps block + descendants for the payload run.
-- **Relative indent in payloads** (R3): for `after`/`before` and
-  `replace_subtree`, payload `indent: 0` = the anchor's level. For `inside`,
-  payload `indent: 0` = **the container's child level** (anchor + 1). Worked
-  examples: sibling-insert —
+- **Relative indent in payloads** (R3): in a run of blocks —
+  `insert_blocks.blocks` and `replace_subtree.blocks` — a block's depth is
+  `relative_indent` (default 0), never a read's `indent`, which is the
+  absolute depth in the document; a block of such a run carrying `indent`
+  is refused naming the rename (`core/api/v2/service/stateops.go`
+  `payloadRelativeIndent`). Other block payloads keep the document's own
+  spelling: a cell's blocks in `set_cell.value` nest with `indent`. For
+  `after`/`before` and `replace_subtree`,
+  payload `relative_indent: 0` = the anchor's level. For `inside`, payload
+  `relative_indent: 0` = **the container's child level** (anchor + 1).
+  Worked examples: sibling-insert —
   `{"op":"insert_blocks","after":"b3","blocks":[{"type":"paragraph","text":"same level as b3"}]}`;
   child-insert —
-  `{"op":"insert_blocks","inside":"b3","position":"last","blocks":[{"type":"paragraph","text":"child of b3"},{"indent":1,"type":"paragraph","text":"grandchild"}]}`.
+  `{"op":"insert_blocks","inside":"b3","position":"last","blocks":[{"type":"paragraph","text":"child of b3"},{"relative_indent":1,"type":"paragraph","text":"grandchild"}]}`.
 - **Targeting.** `insert_blocks` and `move_block` take **at most one** of
   `after`/`before`/`inside`; more than one is 400 `ambiguous_input` naming the
   fields supplied. `position` is legal only with `inside`, where it defaults
@@ -941,7 +1171,7 @@ with no positional/index/offset addressing anywhere (§3.1–3.2). It is:
 - **Root targeting.** Omitting all of `after`/`before`/`inside` appends at the
   end of the document root. This is the ops-path into an empty object: SPEC §7
   keeps title/description out of the document, so a fresh object has zero
-  addressable blocks. Payload `indent: 0` = the document's top level.
+  addressable blocks. Payload `relative_indent: 0` = the document's top level.
   `position: "first"` means the start of the **document**, not the state
   root's first child: it anchors before the first document block, so inserted
   content never lands above the title or the other structural header blocks,
@@ -974,7 +1204,13 @@ with no positional/index/offset addressing anywhere (§3.1–3.2). It is:
   carry is REFUSED** at its own `set`/`add`/`remove` entry rather than
   silently rounded, dropped or written as null. The favorite flag stays
   authorable and takes only `true` or `false`
-  (`core/api/v2/service/stateops.go:1236`).
+  (`core/api/v2/service/stateops.go:1236`). **A refusal names the property it
+  refuses the way the caller sent it**, the slug or (under `?keys=name`) the
+  display name, in its message as in its issue path, not by its stored key,
+  which for a space-minted property is a 24-hex id the caller was never
+  served. The spelling is the one written in that field: an op may spell one
+  property two ways in two fields, and each refusal addresses its own
+  (`core/api/v2/service/stateops.go:1102`).
 - **`set_properties` `add`/`remove`**: per-key list edits for list-shaped
   formats only (select, multi_select, objects, files — SPEC §3).
   `{"op":"set_properties","add":{"tags":["urgent"]},"remove":{"assignee":["bafy…"]}}`
@@ -1003,8 +1239,8 @@ with no positional/index/offset addressing anywhere (§3.1–3.2). It is:
   payload position — `ops[3].blocks[0] → "b1a2…"`), `created_views` (its twin
   for server-minted view ids, keyed by the same exact nested payload path),
   `diff_stats`, and `warnings` — the same warning-grade C6 channel reads use,
-  so hazards an edit introduces (for example an unguarded date comparison
-  that also matches undated objects) surface instead of passing silently. A
+  so hazards an edit introduces (for example a date preset its condition
+  ignores) surface instead of passing silently. A
   client-supplied payload id resolves an existing block and preserves that
   identity, so it is absent from both maps. Both receipts follow `?ids=`:
   compact labels by default, full ids with `ids=full`
@@ -1350,14 +1586,13 @@ Secondary example — programmatic composition (the structured array):
   for good. Presence predicates and counting presets keep their values
   untouched (`core/api/v2/service/search.go:790`).
 - **The structured `filters` array is shape-validated before it reaches the
-  store**, because three malformed shapes otherwise degrade silently into
-  MATCH EVERYTHING: a node carrying both the group and the leaf arms, a group
-  with an empty `filters` array, and a leaf with no `condition` (which a
-  misspelled key also produces). Each is a path-addressed 400 whose hint
-  states that the shape matches every object. The gate runs on the query path
-  AND on `POST /queries` and on a view op's `set.filters`, because a persisted
-  match-everything filter is a saved query that quietly contains the whole
-  space. The served schema matches the enforcement: the leaf arm requires
+  store**, because three malformed shapes otherwise degrade silently: a node
+  carrying both the group and the leaf arms, a group with an empty `filters`
+  array, and a leaf with no `condition` (which a misspelled key also
+  produces). Each is a path-addressed 400 whose hint names the repair. The
+  gate runs on the query path AND on `POST /queries` and on a view op's
+  `set.filters`, because a persisted malformed filter is a saved query that
+  quietly filters less than it says. The served schema matches the enforcement: the leaf arm requires
   `condition` and the group arm's `filters` carries `minItems: 1`. The shared
   document codec is deliberately untouched and keeps accepting condition-less
   leaves, since stored dataviews legitimately carry them
@@ -1384,10 +1619,20 @@ Secondary example — programmatic composition (the structured array):
      and sorts. The result includes one lookahead row: `total` is a lower
      bound when clipped, and `has_more` reports whether another page is
      available.
-  5. **Empty-date hazard surfaces.** SPEC §6.2: an unguarded `less`/
-     `lessOrEqual` date comparison matches undated objects. Document import
-     warns; the search path does too — the same warning text rides the C6
-     `warnings` channel.
+  5. **Ordering conditions skip undated objects.** SPEC §6.2: `less`,
+     `less_or_equal`, `greater` and `greater_or_equal` (the spellings the
+     structured form accepts) compared against a date or a date preset never
+     match an object with no value for the property (any-store v2 compares
+     only values of one type), so `dueDate < today()` lists dated objects
+     only. The exception needs `include_time: true` and no preset: a
+     `less_or_equal` or `greater_or_equal` with no value then compares against
+     null and a `valueFromRelation` operand compares encoded bytes, and either
+     can match a missing value. With the default `include_time: false` the
+     operand becomes a day bound (an absent one reads as the epoch day): `>=`
+     and `<` use the start of the day, `>` and `<=` its end, and the undated
+     stay out. To include the
+     undated, OR an `empty` leaf in. Neither import nor search warns about
+     this.
   6. **`type` is a filterable pseudo-key.** The top-level `type` stays a
      single type key (the small-model form, C2). Multi-type queries use the
      filter channel: `type IN ("task", "bug")` — resolved key→id server-side
@@ -1443,9 +1688,13 @@ Secondary example — programmatic composition (the structured array):
   total. Unknown filter and sort keys keep the skip-with-warning behaviour on
   the global path (`core/api/v2/service/search.go:178`).
 - **Stored-view execution (`?view=`) substitutes dynamic placeholders.**
-  SPEC §6.2's `_filter_template_<n>_` values are client-substituted and opaque
-  to the middleware — a query evaluated server-side against the literal string
-  matches nothing. The handler substitutes `_filter_template_2_` → the
+  SPEC §6.2's `_filter_template_<n>_` values are client-substituted; the
+  codec leaves them verbatim. Stored-view execution substitutes into every
+  string-valued leaf, whatever the property's format. Direct search
+  (`POST .../search`) does not substitute: it applies ordinary value
+  validation, so a placeholder in a date leaf or an unknown select option is a
+  400, and on a text leaf it compares the literal token with a warning. The
+  handler substitutes `_filter_template_2_` → the
   caller's participant id (`_participant_<space>_<account>`) and
   `_filter_template_1_` → the hosting object id before building the store
   query; any other placeholder degrades to a C6 warning, never a silent
@@ -1469,6 +1718,39 @@ Secondary example — programmatic composition (the structured array):
   default for small models; the array serves round-trip and programmatic
   composition (both ship — B2 only tunes steering, §4).
 - Sort by any property key. **[B3]** `resultFormat=rows` stays gated.
+- **A text search serves the types its query names** (space and global
+  search). With a non-blank `query` and neither `type` nor
+  `filter`/`filters`, the types whose name or plural name the query matches
+  lead the rows. The lookup's work follows the hits, not the number of
+  types: one full-text query runs over the index's name and plural-name
+  docs only (`ftsearch.SearchNames`, through
+  `ObjectStore.FulltextNameHits`), with the detailed query object names
+  get; every hit counts (no other text of a type, such as a description,
+  competes or decides) once it passes the store's near-zero score gate (a
+  hit under the floor needs highlight ranges). The doc budget starts at 500
+  and doubles while the index has more name hits, up to 10,000 name docs,
+  the bound: past it a type can be missed, and `list_types` lists every type
+  of a space. The hit objects are read by id, and those that are visible
+  types of the searched spaces kept. With no name hit at all, the store's
+  own fallback applies, a case-insensitive substring of the name or plural
+  name, as one store query over type objects. Visible means live (bundled
+  types included; uninstalled, archived and deleted types never match) and
+  not hidden. A type row is `{id, name, kind:"type", key, plural_name}`
+  (`plural_name` is `""` when the type has none), plus `space_id` on global
+  search; `key` is the spelling `list_types` serves, decided against the
+  live types that could claim it, and `search_space` with `type: <key>`
+  lists the type's objects, `create_object` with it adds one. Object rows
+  are unchanged and carry no `kind`; `ObjectRow.MarshalJSON` writes the two
+  shapes. The result is one list, the matching types (by score, then space
+  and id) then the objects as before: `total` counts both, `offset` and
+  `limit` slice the combined list, and `has_more` follows from it, so the
+  objects are served from `max(0, offset - types)` with what the page has
+  left. Global search reads the types through the store's cross-space read,
+  which never reopens a store offloaded meanwhile; a space it could not
+  read adds the incomplete-results warning, and a space whose collision
+  read was skipped serves none of its types, since a key decided from a
+  partial set could name another type. A cancelled search starts no further
+  store read after the name search (`core/api/v2/service/searchtypes.go`).
 - **Search rows carry `discussion`** (space search, global search and the
   search stream): the object's discussion chat id from its `discussionId`
   detail, as the object read serves it, absent when there is none.
@@ -1831,10 +2113,101 @@ Design: `docs/superpowers/specs/2026-10-06-apiv2-space-chat-stream-design.md`.
 ### Phase 7 — spaces
 
 ```
-GET   /v2/spaces/{space_id}      # RPC-free tech-space-view read
+GET   /v2/spaces/{space_id}      # id, name, optional description and icon_image, role, member_count
 POST  /v2/spaces                 # ONE WorkspaceCreate call
 PATCH /v2/spaces/{space_id}
+GET   /v2/spaces/stream          # SSE: GET /v2/spaces held open; when enabled
+GET   /v2/spaces/{space_id}/sync # the app's sync status + the storage quota
 ```
+
+- GET-one reads the caller's `role` from their participant and `member_count`
+  from the active participants counted by the members list. Both are output-only.
+- **`GET /v2/spaces/{space_id}/sync`** (`get_sync_status`) is the space's
+  sync state for an agent asked "is my data syncing?". It is a unary read,
+  not a stream, and never waits on the backup node: the quota is a snapshot
+  the uploader publishes (`filesync.SpaceLimits`), and the status is
+  computed without the app's storage warning, the one input that reads the
+  account's usage. Its counts are read from the store by the filters of the
+  app's sync subscriptions (`syncsubscriptions.*Filters`), without creating
+  any: the subscriptions exist to push the app's widget, and a read that
+  built them would leave three live subscriptions behind for every space it
+  touched, for the rest of the session.
+  - **The object status and counts are the app's own** (`spacesyncstatus`
+    `SpaceStatus`, the value its sync widget is sent): `pending_object_count`
+    includes objects not downloaded yet, `uploading_file_count` is this
+    account's files still uploading. Three mappings differ from the app on
+    purpose. A local-only account is `status: local_only` (the app says
+    offline). A space whose node connection has not been tried yet is
+    `connecting` (the app shows the connection as fine until the first
+    check). And the app's `StorageLimitExceed` is not computed for this read
+    at all: the app raises it below 10% of the CALLER's own account storage
+    left, whichever space this is, and also when that usage could not be read.
+  - **`objects` pages what is out of sync on this device**, most recently
+    changed first: the app's pending objects (syncing, queued or error,
+    oversized excluded) and the files refused for the limit as
+    `not_backed_up`, which the app marks oversized and counts apart. Refused
+    files are counted and listed space-wide, also in a one-to-one space.
+    Counts alone are the default; `?objects=true` adds the list. Local-only
+    lists nothing.
+    Objects not downloaded yet are counted, not listed: an agent can neither
+    read nor name them.
+  - **`storage` is the quota the uploader itself checks for the space**:
+    the limit of whoever pays, the usage the node last reported plus the
+    uploads it confirmed since (a confirmed file still reading waiting in the
+    store is counted once, among the waiting; one a later report already
+    includes is kept, marked, for ten minutes past the first report that
+    includes it, so a store lagging behind the report does not count it
+    twice), `pending_bytes` for this account's files still waiting (archived
+    ones too: archiving does not stop an upload), and `left_bytes` after the
+    waiting files are taken the way
+    the uploader takes them: oldest first, a file that does not fit refused
+    without taking room. The waiting files are read before the quota, so an
+    upload completing between the two reads is counted (twice at worst, never
+    lost). The uploader really takes files in the order it scheduled them,
+    which a failed attempt can change; that order is not readable here. Whoever pays is the space owner, and
+    in a one-to-one space each member for their own files (the file node
+    bills the caller's own account there, and heart does not list the
+    derived owner as a participant). Absent in local-only mode and until the
+    node reports. Estimates: a file counts at its original's size, so an
+    image's resized copies are left out, and other members' and other
+    spaces' waiting uploads are not counted.
+  - **`upgrade_needed` is a shortage seen, not forecast, that a plan upgrade
+    fixes**, judged on the node's own reported room alone, never on local
+    bookkeeping and never after taking the waiting files off it (a waiting
+    file can already be in the report, and a confirmation can overlap one, so
+    either could make a shortage up; the node's figure cannot): the usage is
+    at the limit (or the limit is zero), or the files refused for it do not
+    fit in the room the node shows; the caller pays for the space; the
+    network is Anytype's; the space report is under five minutes old (an
+    older one is from a device that was offline, and the plan may have
+    changed since); and a caller's account report under five minutes old
+    PROVES the limit is the plan's shared one (`filesync.isPlanLimit`): it
+    equals the account's shared limit and is larger than everything the
+    account gave to spaces with a limit of their own together
+    (`AccountLimitBytes - LimitBytes`), so it cannot be one of those. Anything
+    short of that proof (a stale account report, a node that sends no whole
+    limit, a limit that could be an isolated one) advises no purchase. A refused file alone is no shortage: it can
+    be stale, retried only by the device that holds it. Waiting files that
+    will not fit are a forecast and only a note.
+  - **`notes`** say in one sentence each what is wrong and who can fix it:
+    the payer, a member deleting files they added, the space owner, or a
+    self-hosted node's administrator. Buying storage is advised in prose
+    exactly where `upgrade_needed` is true, and on an upload only under the
+    same gate with the file alone larger than the room the node shows. With
+    no report, or a stale one, refused files are named without a remedy, and
+    an upload's note says what the last report said, with none. In a
+    one-to-one space the caller's own shortage gets a note of its own when
+    only the other member's files were refused. A payer not yet known (the
+    membership not indexed) gets a neutral remedy.
+  (`core/api/v2/service/syncstatus.go`)
+- **The spaces stream** (`APIV2_SPACE_STREAM.md`) serves the list's row set
+  over Server-Sent Events and keeps it current: `space_added`,
+  `space_updated`, `space_removed` with a reason, `not_granted_updated`. It
+  calls the list's own `visibleSpaces` over a subscription to the tech
+  space's views, with the key's CURRENT grant: a grant edit reaches an open
+  stream as removals and additions, a revoked or expired key ends it with
+  `stream_closed`. Ids are always full; its own cap is 16 streams
+  (`core/api/v2/service/spaces_stream.go`, `core/api/server/keywatch.go`).
 
 - **`PATCH /v2/spaces/{space_id}` requires at least one of
   `name`/`description`** — an accepted empty update would let a caller believe
@@ -1849,7 +2222,11 @@ PATCH /v2/spaces/{space_id}
   two-axis view predicate (local status and account status): the single-space
   read, the spaces list, the global-search fan-out and every space-scoped
   route. A retained view for a deleted, left or still-joining space 404s or is
-  filtered out rather than exposing stale nested data. The one asymmetry is
+  filtered out rather than exposing stale nested data. A space that is still
+  **loading** on this device is live (`spaceViewState`,
+  `APIV2_SPACE_STREAM.md` §3.3): it is listed and served, its store reads
+  carry a warning, and a write or a live read into it waits a bounded time
+  and then answers 503 `space_loading` (§3.4). The one asymmetry is
   that internal space-scoped calls may address the tech space, which the
   single-space read never advertises (`core/api/v2/service/space.go:100`).
 - **Workspace RPC failures are classified on their description**, like chat
@@ -1989,6 +2366,11 @@ Per-op fetch keeps the smallest consumers at the smallest schema surface
 secondary "multiple ops in one request" illustration. All generation-facing
 schemas follow C13.
 
+- **Guides ride the same lookup.** `GET /v2/schemas/guide` (the `get_schema`
+  tool, kind `guide`) serves a markdown building guide in `guide`, and the
+  index lists guides under `guides`. A guide response has no `endpoint`,
+  `schema` or `example`: those members are absent, never `null` or `""`,
+  so the published response schema holds for both shapes.
 - **The compact filter-string grammar is served on the `filters` kind** (one
   concept, one slot, C2): that kind's response carries the structured-array
   schema AND the string grammar (EBNF + examples), the same artifact the §7
@@ -2112,7 +2494,7 @@ lives.
 | `find` | `space, query?, type?, filter?, limit?` | Phase 4 search | filter = string form; results are enumerated handles + minimal fields. With none of `query`/`type`/`filter` the call would match nothing, so it LISTS the space instead — unnumbered, assigning no handles, because handle 1 of a listing is not the object anyone asked for |
 | `read` | `object, mode=full\|outline` | Phase 1 read | both modes use server-issued short block labels; `full` returns complete block text, `outline` caps each block's text at 80 runes |
 | `describe` | `space, type, options?, starting_with?` | `types/{type}/schema?flavor=table` **[build — 501 stub today]** | the accuracy lever, **called before create/set**; interim degraded form assembled wrapper-side; every backing GET is space-scoped, so the tool takes `space` too. It reports what is SETTABLE. Its `options` argument lists ONE select property's options in full — the only route to the options of a select the type does not name; `starting_with` narrows through the route's own prefix search |
-| `create` | `space, type, name, properties?, markdown?` | Phase 2 create | type and property keys validated with did-you-mean; **an unmatched select option name is refused, not created** — the tool pre-validates names wrapper-side and sends the consent flag only where the caller asked for creation; markdown is parsed and folded into the single create snapshot |
+| `create` | `space, type, name, properties?, markdown?` | Phase 2 create | type and property keys validated with did-you-mean; **an unmatched select option name is refused, not created** — the tool pre-validates names wrapper-side and sends the consent flag only where the caller asked for creation; markdown is parsed and folded into the single create snapshot. It takes no `template`, so a create with markdown skips the type's default template (a body is a choice of content); a caller that wants the default with content creates without markdown, which starts from the default, then appends with `add_blocks` |
 | `set_properties` | `object, set?{key: value}, add?{key: […]}, remove?{key: […]}` | `set_properties` op incl. per-key `add`/`remove` | mirrors the op so a one-tag append never rewrites the whole array (reintroducing the read→rewrite→write trap at the wrapper layer would defeat it); `add` on a non-empty select errors, steering to `set`; scalar→array coercion is server-side |
 | `check_item` | `object, block, checked` | `update_block` op | the one block-field tool: checkbox **blocks** are a common note shape; other block-field updates (color/align/language/retype) stay excluded — SKILL.md steers task completion to properties |
 | `add_blocks` | `object, after?\|under?, markdown` | `insert_blocks` op, `markdown` payload | **markdown channel**; server parses → flat blocks (§7.1) |

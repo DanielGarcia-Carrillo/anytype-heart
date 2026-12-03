@@ -53,7 +53,7 @@ func decodeSearchRequest(c *gin.Context) (v2model.SearchRequest, bool) {
 	if err := dec.Decode(&req); err != nil {
 		issue := v2model.Issue{Message: err.Error(), Hint: "the search body takes query, type, filter, filters, sorts, fields"}
 		if field, ok := unknownFieldName(err); ok {
-			issue.Path = "/" + field
+			issue.Path = v2model.MemberPointer(field)
 			if field == "limit" || field == "offset" {
 				issue = issue.Hintf("pagination is a query parameter, not a body field — resend with %s", v2model.Resend(field, "25"))
 			}
@@ -84,16 +84,16 @@ func unknownFieldName(err error) (string, bool) {
 // SearchObjectsHandler searches one space
 //
 //	@Summary		Search objects in a space
-//	@Description	`filter` and `filters` are two spellings of the same thing, the compact string and the structured array; sending both is refused. This is a read carried by POST because the query needs a body, so pagination stays in the query string and a `limit` or `offset` in the body is refused.
+//	@Description	`filter` (compact string) and `filters` (structured array) spell one filter; send one. Pagination is a query parameter, refused in the body. Without type, filter or filters, types whose name matches query lead as rows with kind type; search_space with type set to a row's key lists its objects, create_object with it adds one.
 //	@Id				search_space
 //	@Tags			Search
 //	@Accept			json
 //	@Produce		json
-//	@Param			space_id	path		string									true	"Space id, from GET /v2/spaces"
+//	@Param			space_id	path		string									true	"Space id, from GET /v2/spaces (every space: POST /v2/search)"
 //	@Param			request		body		object									true	"Search request"
 //	@Param			offset		query		int										false	"Items to skip"		default(0)
 //	@Param			limit		query		int										false	"Items to return"	default(25)
-//	@Success		200			{object}	v2model.ListResponse[v2model.ObjectRow]	"Minimal object rows"
+//	@Success		200			{object}	v2model.ListResponse[v2model.ObjectRow]	"Minimal object rows, led by the types a text query matches by name (kind type)"
 //	@Failure		400			{object}	v2model.Error							"Invalid request (validation_failed / ambiguous_input)"
 //	@Failure		404			{object}	v2model.Error							"Space not found"
 //	@Security		bearerauth
@@ -124,7 +124,7 @@ func SearchObjectsHandler(s *v2service.Service) gin.HandlerFunc {
 // GlobalSearchObjectsHandler searches every space
 //
 //	@Summary		Search objects across spaces
-//	@Description	Type keys and option names resolve per space; unresolved spaces produce warnings. Searches loaded spaces using query as full text over names and indexed content. total is a lower bound when clipped; use has_more to request further pages. Warnings report loading or unavailable stores. Each row carries space_id.
+//	@Description	Searches loaded spaces; type keys and option names resolve per space. Warnings report skipped or unavailable spaces. total is a lower bound when clipped; page while has_more. Rows carry space_id. Without type, filter or filters, types whose name matches query lead as rows with kind type; search_space with type set to a row's key lists its objects, create_object with it adds one.
 //	@Id				search_global
 //	@Tags			Search
 //	@Accept			json
@@ -133,7 +133,7 @@ func SearchObjectsHandler(s *v2service.Service) gin.HandlerFunc {
 //	@Param			offset	query		int										false	"Items to skip"		default(0)
 //	@Param			limit	query		int										false	"Items to return"	default(25)
 //	@Param			ids		query		string									false	"How each row's space_id is spelled: compact (default) is the short space reference; full is the whole <cid>.<replicationKey> id, and the spelling to store outside this API"
-//	@Success		200		{object}	v2model.ListResponse[v2model.ObjectRow]	"Minimal object rows with space_id"
+//	@Success		200		{object}	v2model.ListResponse[v2model.ObjectRow]	"Minimal object rows with space_id, led by the types a text query matches by name (kind type)"
 //	@Failure		400		{object}	v2model.Error							"Invalid request"
 //	@Security		bearerauth
 //	@Router			/v2/search [post]
@@ -150,7 +150,7 @@ func GlobalSearchObjectsHandler(s *v2service.Service) gin.HandlerFunc {
 			RespondError(c, err)
 			return
 		}
-		resp := v2model.NewListResponse(rows, total, offset, limit, hasMore, v2service.SearchNarrowHint)
+		resp := v2model.NewListResponse(rows, total, offset, limit, hasMore, v2service.GlobalSearchNarrowHint(offset, limit))
 		// Cross-space search does not compute an exact total when clipped.
 		if hasMore {
 			resp.Message = "at least " + resp.Message

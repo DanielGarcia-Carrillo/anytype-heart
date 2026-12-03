@@ -1,7 +1,7 @@
 package ftsearch
 
 /*
-#cgo windows,amd64 LDFLAGS:-L${SRCDIR}/../../../../deps/libs/windows-amd64 -ltantivy_go -lm -pthread -lws2_32 -lbcrypt -lntdll -luserenv
+#cgo windows,amd64 LDFLAGS:-L${SRCDIR}/../../../../deps/libs/windows-amd64 -ltantivy_go -lm -pthread -lws2_32 -lbcrypt -lntdll -luserenv -lsynchronization
 #cgo darwin,amd64 LDFLAGS:-L${SRCDIR}/../../../../deps/libs/darwin-amd64 -ltantivy_go -lm -pthread -ldl
 #cgo darwin,arm64 LDFLAGS:-L${SRCDIR}/../../../../deps/libs/darwin-arm64 -ltantivy_go -lm -pthread -ldl
 #cgo ios,arm64 LDFLAGS:-L${SRCDIR}/../../../../deps/libs/ios-arm64 -ltantivy_go -lm -pthread -ldl
@@ -118,6 +118,11 @@ type FTSearch interface {
 	// is pure waste for record-only responses — pass withHighlights=false
 	// unless the caller returns highlight fragments to the client.
 	Search(spaceId string, query string, limit int, withHighlights bool) (results []*DocumentMatch, err error)
+	// SearchDocs runs Search with highlights over the docs with the given ids
+	// only: it reads the highlights of chosen docs a search without them
+	// found, at the cost of those docs alone. A doc the query does not match
+	// is left out.
+	SearchDocs(spaceId string, query string, docIds []string) (results []*DocumentMatch, err error)
 	// SearchChat searches only message documents ("chatId/m/...") so messages
 	// don't compete with the rest of the space for the limit. Empty chatId
 	// searches messages of all chats; empty spaceId searches all spaces.
@@ -126,6 +131,11 @@ type FTSearch interface {
 	SearchChat(spaceId string, chatId string, query string, creators []string, limit int) (results []*DocumentMatch, err error)
 	// NamePrefixSearch special prefix case search
 	NamePrefixSearch(spaceId string, query string, limit int) (results []*DocumentMatch, err error)
+	// SearchNames runs Search, without highlights, over name and plural-name
+	// docs ("objectId/r/name", "objectId/r/pluralName") only, so names don't
+	// compete with body text for the limit and a hit's path is always one of
+	// the two. Empty spaceId searches all spaces.
+	SearchNames(spaceId string, query string, limit int) (results []*DocumentMatch, err error)
 	ListByIdPrefix(prefix string) (ids []string, err error)
 	// ListIdsBySpace returns up to limit document ids belonging to the space;
 	// callers that need the full set must pass a sufficient limit or
@@ -711,8 +721,38 @@ func (f *ftSearch) NamePrefixSearch(spaceId, query string, limit int) ([]*Docume
 	return f.performSearch(spaceId, query, limit, false, f.buildObjectQuery)
 }
 
+func (f *ftSearch) SearchNames(spaceId, query string, limit int) ([]*DocumentMatch, error) {
+	return f.performSearch(spaceId, query, limit, false, func(qb *tantivy.QueryBuilder, query string) {
+		// the doc id tokenizes to its parts, so a relation doc carries its key
+		// as a term (as buildObjectQuery relies on); boost 0 keeps the
+		// restriction out of the score, which stays the detailed query's
+		qb.BooleanQuery(tantivy.Must, qb.NestedBuilder().
+			Query(tantivy.Should, fieldId, bundle.RelationKeyName.String(), tantivy.TermQuery, 0.0).
+			Query(tantivy.Should, fieldId, bundle.RelationKeyPluralName.String(), tantivy.TermQuery, 0.0),
+			0.0,
+		)
+		f.buildDetailedQuery(qb, query)
+	})
+}
+
 func (f *ftSearch) Search(spaceId, query string, limit int, withHighlights bool) ([]*DocumentMatch, error) {
 	return f.performSearch(spaceId, query, limit, withHighlights, f.buildDetailedQuery)
+}
+
+func (f *ftSearch) SearchDocs(spaceId, query string, docIds []string) ([]*DocumentMatch, error) {
+	if len(docIds) == 0 {
+		return nil, nil
+	}
+	return f.performSearch(spaceId, query, len(docIds), true, func(qb *tantivy.QueryBuilder, query string) {
+		// the raw id field holds the whole doc id; boost 0 keeps the clause
+		// out of BM25 scoring, and the highlights come from the text clauses
+		ids := qb.NestedBuilder()
+		for _, id := range docIds {
+			ids.Query(tantivy.Should, fieldIdRaw, id, tantivy.TermQuery, 0.0)
+		}
+		qb.BooleanQuery(tantivy.Must, ids, 0.0)
+		f.buildDetailedQuery(qb, query)
+	})
 }
 
 func (f *ftSearch) SearchChat(spaceId, chatId, query string, creators []string, limit int) ([]*DocumentMatch, error) {

@@ -17,10 +17,12 @@ package v2service
 //     names; unresolved → did-you-mean, never a silent no-match
 //  4. global search groups spaces with the same resolved query, merges by
 //     the requested sort, and reports lower-bound totals from lookahead
-//  5. the unguarded-date-comparison hazard rides the C6 warnings channel
+//  5. warning-grade codec findings (an ignored date preset) ride the C6 warnings channel
 //  6. `type` is a filterable pseudo-key; the top-level `type` composes by AND
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,7 +34,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/gogo/protobuf/types"
+	"golang.org/x/text/collate"
 
 	"github.com/anyproto/anytype-heart/core/api/util"
 	v2model "github.com/anyproto/anytype-heart/core/api/v2/model"
@@ -43,6 +47,8 @@ import (
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson/storeresolver"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/database"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore/spaceindex"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
 
@@ -64,6 +70,16 @@ var v2BundledQueryKeys = []string{"unreadMentionCount", "unreadMessageCount"}
 
 // SearchNarrowHint is the C10 truncation steering for search results.
 const SearchNarrowHint = "narrow with filter or query, or request the next offset"
+
+// GlobalSearchNarrowHint is the truncation steering of one global search
+// page: the next offset while it is within the global depth cap, the
+// narrowing and the space search past it, where the next offset is refused.
+func GlobalSearchNarrowHint(offset, limit int) string {
+	if offset+limit > maxGlobalSearchOffset {
+		return fmt.Sprintf("the maximum starting offset of global search is %d; narrow with filter or query, or search one space at a time", maxGlobalSearchOffset)
+	}
+	return SearchNarrowHint
+}
 
 // maxGlobalSearchOffset bounds how deep the global merge pages: each resolved
 // query group materializes up to offset+limit+1 records, so an unbounded
@@ -110,20 +126,40 @@ func (s *Service) SearchObjects(ctx context.Context, spaceId string, req v2model
 		return nil, 0, false, nil, err
 	}
 
-	records, total, err := s.runSearchQuery(spaceId, plan, offset, limit)
+	var typeRows []v2model.ObjectRow
+	if servesTypeRows(req) {
+		// a single space: a failed read of its types is the search's error
+		if typeRows, _, err = s.matchingTypeRows(ctx, req.Query, spaceId, []spaceRef{{id: spaceId}}); err != nil {
+			return nil, 0, false, nil, err
+		}
+	}
+	typePage, objectOffset, objectLimit := typeRowsPage(typeRows, offset, limit)
+
+	records, objectTotal, err := s.runSearchQuery(spaceId, plan, objectOffset, objectLimit)
 	if err != nil {
 		return nil, 0, false, nil, err
+	}
+	if len(typeRows) > 0 && len(records) > objectLimit {
+		// a page the type rows fill asks the full-text query for no object,
+		// and the query still reads its one-record lookahead: total learns
+		// from it that object rows follow, the page does not serve it
+		records = records[:objectLimit]
 	}
 
 	builder, err := s.newSearchRowBuilder(spaceId, req.Fields)
 	if err != nil {
 		return nil, 0, false, nil, err
 	}
-	rows := make([]v2model.ObjectRow, 0, len(records))
+	rows := make([]v2model.ObjectRow, 0, len(typePage)+len(records))
+	rows = append(rows, typePage...)
 	for _, record := range records {
 		rows = append(rows, builder.row(record))
 	}
-	return rows, total, offset+len(records) < total, plan.warnings, nil
+	total := len(typeRows) + objectTotal
+	// a store read: it never waits for a loading space, it says so
+	warnings := slices.Concat(plan.warnings, s.LoadingSpaceWarnings(ctx, spaceId))
+	// offset+len(rows) < total, spelled so an offset near MaxInt cannot wrap
+	return rows, total, offset < total-len(rows), warnings, nil
 }
 
 // runSearchQuery executes one space's plan with C10 pagination. Full-text
@@ -134,16 +170,21 @@ func (s *Service) SearchObjects(ctx context.Context, spaceId string, req v2model
 // record distinguishes an exhausted result from a clipped one, so the
 // returned total is exact when the store had fewer matches and a lower
 // bound (offset+limit+1 → has_more true) when it clipped — honest steering
-// either way, within the engine's documented candidate budget.
+// either way, within the engine's documented candidate budget. Both paths
+// end the plan's sorts with the id, so rows that tie on them keep one order
+// across pages.
 func (s *Service) runSearchQuery(spaceId string, plan *searchPlan, offset, limit int) ([]database.Record, int, error) {
 	index := s.store.SpaceIndex(spaceId)
+	sorts := database.WithIdTieBreak(plan.sorts)
 	if plan.textQuery != "" {
 		all, err := index.Query(database.Query{
 			SpaceId:   spaceId,
 			TextQuery: plan.textQuery,
 			Filters:   plan.filters,
-			Sorts:     plan.sorts,
-			Limit:     offset + limit + 1,
+			Sorts:     sorts,
+			// saturating: an offset near MaxInt must not wrap to a negative
+			// limit, which the store reads as unbounded
+			Limit: saturatingAdd(saturatingAdd(offset, limit), 1),
 		})
 		if err != nil {
 			return nil, 0, fmt.Errorf("search space %s: %w", spaceId, err)
@@ -152,7 +193,7 @@ func (s *Service) runSearchQuery(spaceId string, plan *searchPlan, offset, limit
 	}
 	records, total, err := index.QueryAndCount(database.Query{
 		Filters: plan.filters,
-		Sorts:   plan.sorts,
+		Sorts:   sorts,
 		Offset:  offset,
 		Limit:   limit,
 	})
@@ -281,6 +322,13 @@ func (s *Service) buildSearchPlan(spaceId string, req v2model.SearchRequest, str
 	// documents still emit them); candidate lists speak the served spelling
 	// only (never advertise what a channel rejects)
 	acceptKeys := kc.withServedSpellings(refKeys)
+	// the filter string's unknown-key refusal is worded over the served
+	// spellings: acceptance keeps every stored key, and a space-minted
+	// property's stored key is a bson id no listing serves. Served, not the
+	// request's vocabulary: the compact grammar can only spell bare keys,
+	// and a display name is rarely one
+	advertisedKeys := appendMissing(kc.servedSpellings(refKeys), servedBundledSpellings(v2SystemQueryKeys, errKeys{})...)
+	advertisedKeys = appendMissing(advertisedKeys, "type")
 	// the reference list a refusal shows speaks the request's vocabulary
 	// (?keys — §4.3); acceptance stays vocabulary-wide (D3) either way
 	refKeys = kc.referenceSpellings(refKeys, v)
@@ -291,10 +339,17 @@ func (s *Service) buildSearchPlan(spaceId string, req v2model.SearchRequest, str
 	refKeys = appendMissing(refKeys, servedBundledSpellings(v2SystemQueryKeys, v)...)
 	refKeys = appendMissing(refKeys, "type")
 	acceptKeys = appendMissing(acceptKeys, "type")
+	// id and name are hidden built-ins, so the reference spellings leave
+	// them out, but they are row keys a caller asks for by name: advertised
+	// whenever this search accepts them, as list_objects does (GO-7631)
+	for _, key := range []string{"id", "name"} {
+		if slices.Contains(acceptKeys, key) {
+			refKeys = appendMissing(refKeys, key)
+		}
+	}
 	// the hidden counters are accepted, never advertised: refKeys (what a
 	// refusal lists and suggests from) stays without them, and so does the
 	// set the filter string's refusals are worded over
-	advertisedKeys := append([]string(nil), acceptKeys...)
 	acceptKeys = appendMissing(acceptKeys, kc.withServedSpellings(v2BundledQueryKeys)...)
 	// The file aliases join the reference set when active (no real
 	// live property claims the spelling): mimeType/size are live in EVERY
@@ -371,10 +426,10 @@ func (s *Service) buildSearchPlan(spaceId string, req v2model.SearchRequest, str
 	if len(filtersJSON) > 0 {
 		// canonicalize every property leaf to its stored spelling BEFORE
 		// validation and the store query — a served slug in a filter would
-		// otherwise bind a RelationKey the store never matches, silently
+		// otherwise bind a RelationKey no relation owns, silently
 		canonical, err := kc.canonicalizeRawChannel(filtersJSON, "filters", filterFieldPath(fromString))
 		if err != nil {
-			return nil, err
+			return nil, compactFilterPaths(err, fromString, filterFieldPath(fromString))
 		}
 		filtersJSON = canonical
 	}
@@ -400,7 +455,21 @@ func (s *Service) buildSearchPlan(spaceId string, req v2model.SearchRequest, str
 		if err != nil {
 			return nil, mapFilterCodecError(err, fromString)
 		}
-		namedFileType, err := s.resolveTypeLeaves(spaceId, modelFilters, filterFieldPath(fromString), v)
+		// a refusal about one type leaf names the leaf as sent: the model tree
+		// is not in the request's order, so the value is looked up in the
+		// filters the caller wrote
+		var leafPath func(string) string
+		if !fromString {
+			sites := newOptionSiteIndex(func(property string) string { return property })
+			sites.filters(spelledFilters, "/filters", false)
+			leafPath = func(value string) string {
+				if site := sites.lookup(domain.RelationKey(bundle.RelationKeyType.String()), value); site != nil {
+					return site.path
+				}
+				return ""
+			}
+		}
+		namedFileType, err := s.resolveTypeLeaves(spaceId, modelFilters, filterFieldPath(fromString), leafPath, v)
 		if err != nil {
 			return nil, err
 		}
@@ -658,13 +727,25 @@ func parseSearchFilter(filter string, opts filterstring.Options, advertised []st
 // with the property it belongs to.
 var filterNoOptionMessage = regexp.MustCompile(`^property "([^"]+)" has no option named`)
 
+// unexpectedBareWordPrefix opens the parser's verdict on an unquoted word
+// in a value position.
+const unexpectedBareWordPrefix = "unexpected bare word "
+
+// bareWordInstruction is the repair for a bare word in a value position:
+// the compact form's writing rules, each a way a bare word arises.
+const bareWordInstruction = "quote text values, write a date preset as a call like currentWeek(), join conditions with AND or OR, and separate list items with commas"
+
 // filterStringError maps a filterstring parse error to the C6 shape: one
 // issue at /filter carrying the offset-addressed message and a hint with the
 // reference the fault calls for (F6). The parser is a library that knows no
 // space and no operation table — it composes a did-you-mean and spells a
 // raw route for the fallback — so the hint is re-composed here: an unknown
 // key points at the property list, an unknown option name at the option
-// list, and every other parse error at the grammar.
+// list, and every other parse error at the grammar. A bare word in a value
+// position gets the compact form's writing rules as its instruction
+// (bareWordInstruction): which of them the caller broke — a text value left
+// unquoted, a preset written without its call, a missing AND or comma — is
+// the caller's to see, so no rewrite of the filter is offered.
 func filterStringError(spaceId string, err error) error {
 	var pe *filterstring.Error
 	if !errors.As(err, &pe) {
@@ -701,6 +782,9 @@ func filterStringError(spaceId string, err error) error {
 	} else if before, after, found := strings.Cut(guess, "? — "); found {
 		guess, steer = before+"?", after
 	}
+	if strings.HasPrefix(pe.Message, unexpectedBareWordPrefix) {
+		steer = bareWordInstruction
+	}
 	text := repair.Text
 	if guess != "" {
 		text = guess + " — if not, " + text
@@ -726,8 +810,10 @@ func mapFilterCodecError(err error, fromString bool) error {
 		if fromString {
 			path = "/filter"
 		}
-		issues = append(issues, v2model.Issue{Path: path, Message: iss.Message}.
-			Hintf("the filter node shape is on %s", v2model.RefGetSchema("filters")))
+		// the codec's unknown-condition verdict names the value refused, so
+		// it gets its did-you-mean without the filters at hand
+		issues = append(issues, enumTipIssue(v2model.Issue{Path: path, Message: iss.Message}.
+			Hintf("the filter node shape is on %s", v2model.RefGetSchema("filters")), nil))
 	}
 	return v2model.ValidationFailed("invalid filters", issues...)
 }
@@ -765,9 +851,9 @@ func (n searchFilterNode) hasLeafFields() bool {
 // validateFilterStructure enforces the SHAPE of the §6.2 filter tree — the
 // structure the served `filters` schema already describes as a two-armed
 // oneOf, which nothing enforced (surface review M3). Every violation below
-// used to degrade into MATCH EVERYTHING, silently and with no warning, which
-// inverts the surface's central promise ("unresolved → did-you-mean, never a
-// silent no-match") in the most damaging possible direction:
+// used to degrade silently and with no warning into a filter that did not
+// filter, which breaks the surface's central promise ("unresolved →
+// did-you-mean, never a silent no-match"):
 //
 //   - a node carrying both arms, e.g. {"operator":"and","property":"severity",
 //     "condition":"equal","value":"High"} — both the codec and the semantic
@@ -783,7 +869,7 @@ func (n searchFilterNode) hasLeafFields() bool {
 // exception, the tree being recursive), so it is exactly where a small model
 // is most likely to emit these shapes. It runs on the query path AND on
 // POST /queries, where a malformed filter would otherwise be persisted into
-// the query's dataview and match everything for good.
+// the query's dataview for good.
 func validateFilterStructure(nodes []searchFilterNode, path string) []v2model.Issue {
 	var issues []v2model.Issue
 	for i, node := range nodes {
@@ -794,13 +880,13 @@ func validateFilterStructure(nodes []searchFilterNode, path string) []v2model.Is
 				Path:    nodePath,
 				Message: "a filter node is either a group (operator + filters) or a leaf (property + condition), not both",
 				Hint: `to combine conditions write {"operator":"and","filters":[{"property":"…","condition":"…","value":…}]}; ` +
-					`a node with both is read as an empty group, which matches everything`,
+					`a node with both is rejected`,
 			})
 		case node.isGroup() && len(node.Filters) == 0:
 			issues = append(issues, v2model.Issue{
 				Path:    nodePath + "/filters",
 				Message: fmt.Sprintf("group %q has no filters", node.Operator),
-				Hint:    "an empty group matches every object — remove it, or give it at least one leaf",
+				Hint:    "an empty group has nothing to evaluate — remove it, or give it at least one leaf",
 			})
 		case node.isGroup():
 			issues = append(issues, validateFilterStructure(node.Filters, nodePath+"/filters")...)
@@ -812,7 +898,7 @@ func validateFilterStructure(nodes []searchFilterNode, path string) []v2model.Is
 					Path:    nodePath + "/condition",
 					Message: fmt.Sprintf("filter on %q has no condition", node.Property),
 				}.Hintf("a leaf needs a condition (equal, not_equal, contains, in, empty, …); "+
-					"without one the filter is dropped and every object matches — the node shape is on %s", v2model.RefGetSchema("filters")))
+					"add the condition — the node shape is on %s", v2model.RefGetSchema("filters")))
 			}
 		}
 	}
@@ -869,9 +955,9 @@ func (s *Service) validateStructuredFilters(spaceId string, raw json.RawMessage,
 			}
 			format, formatKnown := formatName(canonical)
 			// a date property takes unix seconds in the structured form
-			// (SPEC §6.2) — an RFC 3339 string would survive to the store,
-			// compare string-against-int64 and silently match nothing (or,
-			// through the quick-option day-range transform, everything).
+			// (SPEC §6.2) — an RFC 3339 string would survive to the store
+			// unconverted, and what a string leaf then selects is not
+			// something a caller can see.
 			// The string form converts RFC 3339 at parse time; here the
 			// mistake is rejected with the conversion spelled out.
 			if formatKnown && format == "date" {
@@ -883,7 +969,7 @@ func (s *Service) validateStructuredFilters(spaceId string, raw json.RawMessage,
 					} else {
 						issue.Message = fmt.Sprintf("property %q is a date — the structured form takes unix seconds, and %q is not a date", node.Property, value)
 					}
-					issue.Hint = dateValueRepair(node.Property, value, sec, isDate)
+					issue.Hint = dateValueRepair(node.Property, node.Condition, value, sec, isDate)
 					issues = append(issues, issue)
 				}
 			}
@@ -898,7 +984,7 @@ func (s *Service) validateStructuredFilters(spaceId string, raw json.RawMessage,
 						issues = append(issues, v2model.Issue{
 							Path:    nodePath + "/value",
 							Message: fmt.Sprintf("property %q has no option named %q — a query never creates options", node.Property, value),
-						}.WithHint(didYouMean(value, names, v2model.Hintf("list them with %s", v2model.RefListPropertyOptions(spaceId, node.Property)))))
+						}.WithHint(didYouMean(value, names, v2model.Hintf("list them with %s", v2model.RefListPropertyOptions(spaceId, kc.routeKey(canonical, node.Property))))))
 					}
 				}
 			}
@@ -912,23 +998,30 @@ func (s *Service) validateStructuredFilters(spaceId string, raw json.RawMessage,
 }
 
 // dateValueRepair is the hint beside a date refusal in the structured form.
-// The compact example is offered only where the caller can paste it back and
-// have it parse: the grammar's `key` production is a bare identifier
-// (filterstring.IsBareKey), so a display name like "Close date" — a spelling
-// §7.5a accepts — has no compact form at all, and a value that is no date has
-// no compact literal either. An example the parser rejects at the first space
-// costs a whole round trip to find out about, which is worse than no example.
-// Everything offered carries the caller's own spelling, so the repair is
-// written in the vocabulary the request was.
-func dateValueRepair(spelling, value string, sec int64, isDate bool) string {
-	switch {
-	case isDate && filterstring.IsBareKey(spelling):
-		return fmt.Sprintf(`RFC 3339 dates belong to the compact filter string, e.g. "filter": "%s > \"%s\"" — or use a datePreset`, spelling, value)
-	case isDate:
-		return fmt.Sprintf(`the structured form takes unix seconds — send "value": %d for %q, or use a datePreset`, sec, spelling)
-	default:
-		return fmt.Sprintf("the structured form takes unix seconds for %q — or use a datePreset for a named window", spelling)
+// The repair replaces only the leaf's `value` with the computed unix seconds:
+// the condition and `include_time` stay as sent, because either one moves the
+// selected rows (a compact string has no include_time, and `!=` and `>` select
+// different rows). A named window is offered only for the conditions that apply
+// a date preset, spelled as the wire spells it.
+func dateValueRepair(spelling, condition, value string, sec int64, isDate bool) string {
+	alternative := ""
+	if _, applies := datePresetConditionNames[normalizeCondition(condition)]; applies {
+		alternative = `, or use "date_preset" for a named window`
 	}
+	if isDate {
+		return fmt.Sprintf(`replace "value" with %d (unix seconds) for %q and keep the condition and include_time as sent%s`, sec, spelling, alternative)
+	}
+	return fmt.Sprintf(`the structured form takes unix seconds for %q%s`, spelling, alternative)
+}
+
+// datePresetConditionNames are the conditions that apply a date preset's range
+// (transformDateFilter), keyed lower-cased without underscores.
+var datePresetConditionNames = map[string]struct{}{
+	"equal": {}, "in": {}, "less": {}, "lessorequal": {}, "greater": {}, "greaterorequal": {},
+}
+
+func normalizeCondition(c string) string {
+	return strings.ToLower(strings.ReplaceAll(c, "_", ""))
 }
 
 // stringValues extracts the string entries of a filter value (bare string or
@@ -968,7 +1061,7 @@ func containsString(list []string, s string) bool {
 // caught `allIn` (the compact string's HAS ALL) silently returning zero
 // file rows under the earlier =/IN allowlist. Negated leaves exclude a
 // type, so they never widen the scope.
-func (s *Service) resolveTypeLeaves(spaceId string, filters []*model.BlockContentDataviewFilter, path string, v errKeys) (namedFileType bool, err error) {
+func (s *Service) resolveTypeLeaves(spaceId string, filters []*model.BlockContentDataviewFilter, path string, leafPath func(string) string, v errKeys) (namedFileType bool, err error) {
 	// one live snapshot for every leaf of this tree — chain-resolved and
 	// corpse-aware like the top-level type scope (review cause 2: the same
 	// spelling worked at top level and 400'd one level down, and a
@@ -977,16 +1070,18 @@ func (s *Service) resolveTypeLeaves(spaceId string, filters []*model.BlockConten
 	if err != nil {
 		return false, err
 	}
-	return s.resolveTypeLeavesIn(spaceId, filters, path, typeEntries, v)
+	return s.resolveTypeLeavesIn(spaceId, filters, path, leafPath, typeEntries, v)
 }
 
-func (s *Service) resolveTypeLeavesIn(spaceId string, filters []*model.BlockContentDataviewFilter, path string, typeEntries []typeEntry, v errKeys) (namedFileType bool, err error) {
+// leafPath, when set, names the member a type value was written at
+// (/filters/1/value); path is the fallback, the whole filter channel.
+func (s *Service) resolveTypeLeavesIn(spaceId string, filters []*model.BlockContentDataviewFilter, path string, leafPath func(string) string, typeEntries []typeEntry, v errKeys) (namedFileType bool, err error) {
 	for _, f := range filters {
 		if f == nil {
 			continue
 		}
 		if len(f.NestedFilters) > 0 {
-			nested, err := s.resolveTypeLeavesIn(spaceId, f.NestedFilters, path, typeEntries, v)
+			nested, err := s.resolveTypeLeavesIn(spaceId, f.NestedFilters, path, leafPath, typeEntries, v)
 			if err != nil {
 				return false, err
 			}
@@ -998,6 +1093,12 @@ func (s *Service) resolveTypeLeavesIn(spaceId string, filters []*model.BlockCont
 		}
 		positive := !negatedFilterConditions[f.Condition]
 		resolve := func(key string) (string, error) {
+			path := path
+			if leafPath != nil {
+				if at := leafPath(key); at != "" {
+					path = at
+				}
+			}
 			entry, ok, ambiguous, err := s.resolveTypeInput(spaceId, key, typeEntries)
 			if err != nil {
 				return "", err
@@ -1095,16 +1196,70 @@ func (s *Service) spaceRefs(ctx context.Context) ([]spaceRef, error) {
 	return out, nil
 }
 
-// globalRecord is one merged result with its origin space.
+// loadingSpaceIds returns the spaces that are still loading on this device,
+// for the global search's store-read warning. A space is judged by the view
+// it is served by (judgedSpaceView), as everywhere else: with two views of
+// one target, a Loading view that does not name the row does not make the
+// space loading. A failed query warns about nothing: a warning must not
+// fail a search.
+func (s *Service) loadingSpaceIds() map[string]bool {
+	records, err := s.store.SpaceIndex(s.techSpaceId).Query(database.Query{Filters: spaceViewFilters()})
+	if err != nil {
+		log.With("error", err).Warn("global search: query space views")
+		return nil
+	}
+	byTarget := map[string][]*domain.Details{}
+	for _, record := range records {
+		if target := record.Details.GetString(bundle.RelationKeyTargetSpaceId); target != "" {
+			byTarget[target] = append(byTarget[target], record.Details)
+		}
+	}
+	loading := map[string]bool{}
+	for target, views := range byTarget {
+		if isLoadingSpaceView(judgedSpaceView(views)) {
+			loading[target] = true
+		}
+	}
+	return loading
+}
+
+// globalRecord is one merged result with its origin space, the query group
+// that found it, and its sort key under that group's sorts.
 type globalRecord struct {
 	spaceId string
 	record  database.Record
-	sorts   []database.SortRequest
+	group   *globalQueryGroup
+	key     []byte
 }
+
+// globalQueryGroup is the spaces that share one resolved query: one
+// cross-space search serves them all.
+type globalQueryGroup struct {
+	spaceIds []string
+	filters  []database.FilterRequest
+	// sorts are the plan's sorts with the id tie-break
+	sorts []database.SortRequest
+}
+
+// globalFulltextHead is how many of the best full-text matches a global
+// search orders by the requested sorts and the relevance boosts; the rest
+// follow in relevance order. Like the store's re-rank pool
+// (spaceindex.ftRerankPoolSize), it must not depend on the requested page.
+const globalFulltextHead = 100
+
+// relevanceSorts ask the store for plain relevance order, ties by id: the
+// order in which every space's matches are cut, and which a merge of
+// several groups can reproduce.
+var relevanceSorts = database.WithIdTieBreak([]database.SortRequest{{
+	RelationKey: bundle.RelationKey_score,
+	Type:        model.BlockContentDataviewSort_Desc,
+}})
 
 // GlobalSearchObjects resolves names per space, then uses one-shot cross-space
 // search. Spaces with the same resolved filters and sorts share a query, so full-text
 // normally runs once across the account. total is a lower bound when clipped.
+// A text query's matching types lead the rows and count toward total, offset
+// and limit (typeRowsPage), as on the space search.
 func (s *Service) GlobalSearchObjects(ctx context.Context, req v2model.SearchRequest, offset, limit int) ([]v2model.ObjectRow, int, bool, []v2model.Issue, error) {
 	if err := validateSearchShape(req); err != nil {
 		return nil, 0, false, nil, err
@@ -1127,22 +1282,24 @@ func (s *Service) GlobalSearchObjects(ctx context.Context, req v2model.SearchReq
 		total    int
 		warnings []v2model.Issue
 		firstErr error
-		resolved int
+		resolved []spaceRef
 	)
-	type queryGroup struct {
-		spaceIds []string
-		filters  []database.FilterRequest
-		sorts    []database.SortRequest
-	}
-	var groups []*queryGroup
+	var groups []*globalQueryGroup
 	need := offset + limit
 	opened := s.store.OpenedSpaceIds()
+	loading := s.loadingSpaceIds()
 	hasUnloadedSpaces := false
 	for _, space := range spaces {
 		if !slices.Contains(opened, space.id) {
 			hasUnloadedSpaces = true
 			warnings = append(warnings, incompleteSearchIssue())
 			continue
+		}
+		// a space still loading on this device answers from what is indexed
+		// so far; only spaces in the fan-out are named, so the warning
+		// discloses nothing the key cannot see
+		if loading[space.id] {
+			warnings = append(warnings, spaceLoadingWarning(space.short))
 		}
 
 		// rule 4: type keys and option names resolve inside each space's loop
@@ -1163,33 +1320,60 @@ func (s *Service) GlobalSearchObjects(ctx context.Context, req v2model.SearchReq
 			}
 			return nil, 0, false, nil, err
 		}
-		resolved++
-		var group *queryGroup
+		resolved = append(resolved, space)
+		// every space's candidates and the merge below share one total order
+		sorts := database.WithIdTieBreak(plan.sorts)
+		var group *globalQueryGroup
 		for _, existing := range groups {
-			if reflect.DeepEqual(existing.sorts, plan.sorts) && reflect.DeepEqual(existing.filters, plan.filters) {
+			if reflect.DeepEqual(existing.sorts, sorts) && reflect.DeepEqual(existing.filters, plan.filters) {
 				group = existing
 				break
 			}
 		}
 		if group == nil {
-			group = &queryGroup{sorts: plan.sorts, filters: plan.filters}
+			group = &globalQueryGroup{sorts: sorts, filters: plan.filters}
 			groups = append(groups, group)
 		}
 		group.spaceIds = append(group.spaceIds, space.id)
 		warnings = append(warnings, plan.warnings...)
 	}
-	if resolved == 0 && firstErr != nil && !hasUnloadedSpaces {
+	if len(resolved) == 0 && firstErr != nil && !hasUnloadedSpaces {
 		// the request resolved nowhere — the per-space error is the answer,
 		// not an empty result
 		return nil, 0, false, nil, firstErr
 	}
+	// the types whose names match lead the rows, over the spaces the
+	// objects' query runs on; the objects fill what the page has left. A
+	// space whose types could not be read makes the result partial, which
+	// the incomplete-results warning says, as for a skipped store
+	var typeRows []v2model.ObjectRow
+	if servesTypeRows(req) {
+		var typesIncomplete bool
+		if typeRows, typesIncomplete, err = s.matchingTypeRows(ctx, req.Query, "", resolved); err != nil {
+			return nil, 0, false, nil, err
+		}
+		if typesIncomplete {
+			warnings = append(warnings, incompleteSearchIssue())
+		}
+	}
+	typePage, objectOffset, objectLimit := typeRowsPage(typeRows, offset, limit)
+	objectNeed := objectOffset + objectLimit
+	fulltext := req.Query != ""
 	for _, group := range groups {
-		resp := s.mw.ObjectCrossSpaceSearch(ctx, &pb.RpcObjectCrossSpaceSearchRequest{
+		// a full-text group is cut in relevance order, deep enough for the
+		// head the merge orders by the requested sorts
+		sorts, groupLimit := group.sorts, objectNeed+1
+		if fulltext {
+			sorts, groupLimit = relevanceSorts, max(objectNeed, globalFulltextHead)+1
+		}
+		// the request is proto, which has no form for the id tie-break: ctx
+		// carries it to the store
+		resp := s.mw.ObjectCrossSpaceSearch(database.ContextWithIdTieBreak(ctx), &pb.RpcObjectCrossSpaceSearchRequest{
 			SpaceIds: group.spaceIds,
 			FullText: req.Query,
 			Filters:  database.FiltersToProto(group.filters),
-			Sorts:    database.SortsToProto(group.sorts),
-			Limit:    int32(need + 1), // nolint: gosec
+			Sorts:    database.SortsToProto(sorts),
+			Limit:    int32(groupLimit), // nolint: gosec
 		})
 		if resp.Error != nil && resp.Error.Code != pb.RpcObjectCrossSpaceSearchResponseError_NULL {
 			return nil, 0, false, nil, fmt.Errorf("cross-space search: %s", resp.Error.Description)
@@ -1200,14 +1384,18 @@ func (s *Service) GlobalSearchObjects(ctx context.Context, req v2model.SearchReq
 		total += len(resp.Records)
 		for _, record := range resp.Records {
 			details := domain.NewDetailsFromProto(record)
-			merged = append(merged, globalRecord{spaceId: details.GetString(bundle.RelationKeySpaceId), record: database.Record{Details: details}, sorts: group.sorts})
+			merged = append(merged, globalRecord{spaceId: details.GetString(bundle.RelationKeySpaceId), record: database.Record{Details: details}, group: group})
 		}
 	}
 	warnings = dedupeIssues(warnings)
-	if len(groups) > 1 {
-		sortGlobalRecords(merged)
+	switch {
+	case fulltext:
+		s.orderGlobalFulltext(merged)
+	case len(groups) > 1:
+		s.mergeGlobalGroups(merged, func(record globalRecord) []database.SortRequest { return record.group.sorts })
 	}
-	page := merged[minInt(offset, len(merged)):minInt(need, len(merged))]
+	page := merged[minInt(objectOffset, len(merged)):minInt(objectNeed, len(merged))]
+	total += len(typeRows)
 
 	// the row's space_id field is served in the §8.35 short form, minted over
 	// the SAME visible set the fan-out ran on — a global-search row is the
@@ -1217,7 +1405,8 @@ func (s *Service) GlobalSearchObjects(ctx context.Context, req v2model.SearchReq
 		shortRefs[space.id] = space.short
 	}
 	builders := map[string]*objectRowBuilder{}
-	rows := make([]v2model.ObjectRow, 0, len(page))
+	rows := make([]v2model.ObjectRow, 0, len(typePage)+len(page))
+	rows = append(rows, typePage...)
 	for _, entry := range page {
 		builder, ok := builders[entry.spaceId]
 		if !ok {
@@ -1264,29 +1453,118 @@ func dedupeIssues(issues []v2model.Issue) []v2model.Issue {
 	return out
 }
 
-// sortGlobalRecords merges per-space results by the effective sort list.
-// The comparator approximates the store's ordering (no locale collation);
-// ties break by space id then object id for determinism.
-func sortGlobalRecords(records []globalRecord) {
-	sort.SliceStable(records, func(i, j int) bool {
-		a, b := records[i], records[j]
-		for pos, srt := range a.sorts {
-			av := a.record.Details.Get(srt.RelationKey)
-			bv := b.record.Details.Get(b.sorts[pos].RelationKey)
-			comp := av.Compare(bv)
-			if comp == 0 {
-				continue
-			}
-			if srt.Type == model.BlockContentDataviewSort_Desc {
-				return comp > 0
-			}
-			return comp < 0
+// orderGlobalFulltext orders a full-text global search. Every group was cut
+// in relevance order, so the merge first restores one relevance order over
+// all of them; then the best globalFulltextHead matches are ordered by their
+// group's sorts (the requested sorts, then the relevance boosts), and the
+// rest stay in relevance order. Both steps depend only on matches every
+// page's cut holds, so offset paging serves each match once.
+func (s *Service) orderGlobalFulltext(records []globalRecord) {
+	s.mergeGlobalGroups(records, func(globalRecord) []database.SortRequest { return relevanceSorts })
+	s.orderGlobalFulltextHead(records[:minInt(globalFulltextHead, len(records))])
+}
+
+// orderGlobalFulltextHead orders the best matches by their group's sorts the
+// way a space search orders its full-text head: by Order.Compare, stable
+// over relevance order, with formats, options and linked objects resolved
+// over the spaces the head holds. Groups whose sorts differ (a property
+// with another key in each space) share no comparison: such a head is
+// ordered by each row's store key instead.
+func (s *Service) orderGlobalFulltextHead(head []globalRecord) {
+	if len(head) < 2 {
+		return
+	}
+	sorts := head[0].group.sorts
+	var spaceIds []string
+	for _, record := range head {
+		if record.group != head[0].group && !reflect.DeepEqual(record.group.sorts, sorts) {
+			s.sortGlobalRecords(head, func(record globalRecord) []database.SortRequest { return record.group.sorts })
+			return
 		}
-		if a.spaceId != b.spaceId {
-			return a.spaceId < b.spaceId
+		if !slices.Contains(spaceIds, record.spaceId) {
+			spaceIds = append(spaceIds, record.spaceId)
 		}
-		return a.record.Details.GetString(bundle.RelationKeyId) < b.record.Details.GetString(bundle.RelationKeyId)
+	}
+	slices.Sort(spaceIds)
+	indexes := make([]spaceindex.Store, len(spaceIds))
+	for i, spaceId := range spaceIds {
+		indexes[i] = s.store.SpaceIndex(spaceId)
+	}
+	var store database.ObjectStore = indexes[0]
+	if len(indexes) > 1 {
+		store = objectstore.NewUnionOrderStore(indexes)
+	}
+	order := database.NewSetOrder(store, &anyenc.Arena{}, &collate.Buffer{}, sorts)
+	slices.SortStableFunc(head, func(a, b globalRecord) int {
+		return order.Compare(a.record.Details, b.record.Details)
 	})
+}
+
+// keyGlobalRecords encodes each record under its sorts the way its space's
+// store sorts it (database.SortKeyer), with the store's collation, custom
+// orders, date precision and empty placement.
+func (s *Service) keyGlobalRecords(records []globalRecord, sortsOf func(globalRecord) []database.SortRequest) {
+	// one keyer per sort list and space: formats and order maps are per space
+	keyers := map[*database.SortRequest]map[string]*database.SortKeyer{}
+	for i := range records {
+		sorts := sortsOf(records[i])
+		if len(sorts) == 0 {
+			records[i].key = nil
+			continue
+		}
+		bySpace, ok := keyers[&sorts[0]]
+		if !ok {
+			bySpace = map[string]*database.SortKeyer{}
+			keyers[&sorts[0]] = bySpace
+		}
+		keyer, ok := bySpace[records[i].spaceId]
+		if !ok {
+			keyer = database.NewSortKeyer(s.store.SpaceIndex(records[i].spaceId), sorts)
+			bySpace[records[i].spaceId] = keyer
+		}
+		records[i].key = keyer.Key(records[i].record.Details)
+	}
+}
+
+// compareGlobalRecords compares keyed records. The sorts end on the id, so
+// only one id in two spaces ties: the space id decides.
+func compareGlobalRecords(a, b globalRecord) int {
+	return cmp.Or(bytes.Compare(a.key, b.key), strings.Compare(a.spaceId, b.spaceId),
+		strings.Compare(a.record.Details.GetString(bundle.RelationKeyId), b.record.Details.GetString(bundle.RelationKeyId)))
+}
+
+// sortGlobalRecords sorts records by their store keys (keyGlobalRecords).
+func (s *Service) sortGlobalRecords(records []globalRecord, sortsOf func(globalRecord) []database.SortRequest) {
+	s.keyGlobalRecords(records, sortsOf)
+	slices.SortStableFunc(records, compareGlobalRecords)
+}
+
+// mergeGlobalGroups merges the cuts of the query groups, held one group
+// after another, by their store keys (keyGlobalRecords). It never reorders
+// one group's cut: the key of a row can differ from the one its store cut
+// it by (a row's spaceId is filled in after the cut), and the merge of
+// shorter cuts must stay a prefix of the merge of longer ones.
+func (s *Service) mergeGlobalGroups(records []globalRecord, sortsOf func(globalRecord) []database.SortRequest) {
+	s.keyGlobalRecords(records, sortsOf)
+	var cuts [][]globalRecord
+	for start := 0; start < len(records); {
+		end := start + 1
+		for end < len(records) && records[end].group == records[start].group {
+			end++
+		}
+		cuts = append(cuts, slices.Clone(records[start:end]))
+		start = end
+	}
+	for i := range records {
+		next := -1
+		for c, cut := range cuts {
+			if len(cut) > 0 && (next < 0 || compareGlobalRecords(cut[0], cuts[next][0]) < 0) {
+				next = c
+			}
+		}
+		records[i] = cuts[next][0]
+		cuts[next] = cuts[next][1:]
+	}
 }
 
 // servedBundledSpellings spells bundled keys the way the surface serves
@@ -1306,4 +1584,19 @@ func servedBundledSpellings(keys []string, v errKeys) []string {
 		out = append(out, spelling)
 	}
 	return out
+}
+
+// compactFilterPaths re-addresses a refusal about a compact filter string's
+// parse at the string itself: /filter/0/property is the server's own parse,
+// not a member the request has.
+func compactFilterPaths(err error, compact bool, member string) error {
+	if !compact {
+		return err
+	}
+	return rebaseIssuePaths(err, func(path string) string {
+		if path == member || strings.HasPrefix(path, member+"/") {
+			return member
+		}
+		return path
+	})
 }

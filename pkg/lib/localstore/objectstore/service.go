@@ -27,9 +27,12 @@ Fulltext queue flow:
 */
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -108,6 +111,16 @@ type ObjectStore interface {
 
 	IterateSpaceIndex(ctx context.Context, f func(store spaceindex.Store) error) error
 	SpaceIndex(spaceId string) spaceindex.Store
+
+	// FulltextNameHits runs a full-text query once over the name and
+	// plural-name docs of the index (ftsearch.SearchNames) and returns every
+	// hit, not one per object, that passes the near-zero score gate a space
+	// query applies to its candidates (a hit scoring under the floor counts
+	// only with highlight ranges, read for those hits alone). The doc budget
+	// doubles from NameHitsFirstBudget until the index has no more name hits
+	// or NameHitsHardLimit docs were read. spaceId "" searches every space;
+	// each hit carries its own. ctx stops it between index reads.
+	FulltextNameHits(ctx context.Context, spaceId, query string) ([]*ftsearch.DocumentMatch, error)
 
 	// DeleteSpaceIndex closes and forgets the in-memory space index and removes
 	// the space's objectstore data (index + CRDT databases and directory) from disk.
@@ -397,6 +410,61 @@ func (s *dsObjectStore) Close(_ context.Context) (err error) {
 	return err
 }
 
+// NameHitsFirstBudget and NameHitsHardLimit bound FulltextNameHits: the
+// docs its first index read asks for, and the most it reads.
+const (
+	NameHitsFirstBudget = 500
+	NameHitsHardLimit   = 10000
+)
+
+func (s *dsObjectStore) FulltextNameHits(ctx context.Context, spaceId, query string) ([]*ftsearch.DocumentMatch, error) {
+	var hits []*ftsearch.DocumentMatch
+	for budget := NameHitsFirstBudget; ; budget = min(2*budget, NameHitsHardLimit) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		docs, err := s.fts.SearchNames(spaceId, query, budget)
+		if err != nil {
+			return nil, fmt.Errorf("search names: %w", err)
+		}
+		hits = docs
+		if len(docs) < budget || budget >= NameHitsHardLimit {
+			break
+		}
+	}
+	// the near-zero score gate: a weak hit needs highlight ranges, which the
+	// search above did not read, so they are read for the weak hits alone
+	var weak []string
+	for _, hit := range hits {
+		if !spaceindex.PassesScoreGate(hit) {
+			weak = append(weak, hit.ID)
+		}
+	}
+	if len(weak) == 0 {
+		return hits, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	highlighted, err := s.fts.SearchDocs(spaceId, query, weak)
+	if err != nil {
+		return nil, fmt.Errorf("read highlights of weak name hits: %w", err)
+	}
+	passed := make(map[string]bool, len(highlighted))
+	for _, match := range highlighted {
+		if spaceindex.PassesScoreGate(match) {
+			passed[match.ID] = true
+		}
+	}
+	kept := make([]*ftsearch.DocumentMatch, 0, len(hits))
+	for _, hit := range hits {
+		if spaceindex.PassesScoreGate(hit) || passed[hit.ID] {
+			kept = append(kept, hit)
+		}
+	}
+	return kept, nil
+}
+
 func (s *dsObjectStore) SpaceIndex(spaceId string) spaceindex.Store {
 	if spaceId == "" {
 		return spaceindex.NewInvalidStore(errors.New("empty spaceId"))
@@ -626,16 +694,104 @@ func (s *dsObjectStore) authoritativeSpaceIds() []string {
 	if err != nil {
 		log.Error("list space ids from filesystem", zap.Error(err))
 	}
-	add(fsIds)
 	if s.spaceStorageLister != nil {
 		storageIds, serr := s.spaceStorageLister.AllSpaceIds()
 		if serr != nil {
 			log.Error("list space ids from spacestorage", zap.Error(serr))
 		} else {
+			fsIds = s.removeStoresWithoutSpaceStorage(fsIds, storageIds)
 			add(storageIds)
 		}
 	}
+	add(fsIds)
 	return ids
+}
+
+// removeStoresWithoutSpaceStorage removes the object store (index and CRDT databases) of every space
+// among fsIds that is offloaded and has no space storage, and returns the rest. Such a store is a
+// leftover: of a space offloaded by a version that kept it, or one a write recreated after its
+// removal. A store goes only on positive evidence that its space is gone, the statuses its space
+// view has in the tech space's index (offloadedSpaceIds): a space without storage can also be
+// joining, waiting to be fetched again after its corrupted storage was moved aside or after a load
+// that failed, or halfway through an offload whose retry still needs the index. The marketplace and the virtual spaces have no storage by design. An empty storage
+// listing (an account always has its tech and personal spaces) or an unreadable status removes
+// nothing.
+func (s *dsObjectStore) removeStoresWithoutSpaceStorage(fsIds, storageIds []string) []string {
+	if len(storageIds) == 0 {
+		return fsIds
+	}
+	virtualIds, err := s.ListVirtualSpaces()
+	if err != nil {
+		log.Error("list virtual spaces: object stores without space storage are kept", zap.Error(err))
+		return fsIds
+	}
+	offloaded, err := s.offloadedSpaceIds()
+	if err != nil {
+		log.Error("list offloaded spaces: object stores without space storage are kept", zap.Error(err))
+		return fsIds
+	}
+	keep := make(map[string]struct{}, len(storageIds)+len(virtualIds)+1)
+	for _, id := range storageIds {
+		keep[id] = struct{}{}
+	}
+	for _, id := range virtualIds {
+		keep[id] = struct{}{}
+	}
+	keep[addr.AnytypeMarketplaceWorkspace] = struct{}{}
+
+	kept := fsIds[:0:0]
+	for _, id := range fsIds {
+		_, isKept := keep[id]
+		_, isOffloaded := offloaded[id]
+		if isKept || !isOffloaded {
+			kept = append(kept, id)
+			continue
+		}
+		log.Warn("remove the object store of an offloaded space without space storage", zap.String("spaceId", id))
+		if err := s.DeleteSpaceIndex(id); err != nil {
+			log.Error("remove the object store of a space without space storage", zap.String("spaceId", id), zap.Error(err))
+		}
+	}
+	return kept
+}
+
+// offloadedSpaceIds lists the spaces whose space view, in the tech space's index, has the account
+// status Deleted or Removing (the user left the space or was removed from it, or it was deleted)
+// and the local status Missing (its offload finished). Missing alone is not enough: a load that
+// failed for good sets it too, for a space the user is still a member of.
+func (s *dsObjectStore) offloadedSpaceIds() (map[string]struct{}, error) {
+	if s.techSpaceId == "" {
+		return nil, errors.New("tech space id is not known")
+	}
+	records, err := s.SpaceIndex(s.techSpaceId).Query(database.Query{
+		Filters: []database.FilterRequest{
+			{
+				RelationKey: bundle.RelationKeyResolvedLayout,
+				Condition:   model.BlockContentDataviewFilter_Equal,
+				Value:       domain.Int64(model.ObjectType_spaceView),
+			},
+			{
+				RelationKey: bundle.RelationKeySpaceLocalStatus,
+				Condition:   model.BlockContentDataviewFilter_Equal,
+				Value:       domain.Int64(model.SpaceStatus_Missing),
+			},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("query space views: %w", err)
+	}
+	ids := make(map[string]struct{}, len(records))
+	for _, record := range records {
+		switch record.Details.GetInt64(bundle.RelationKeySpaceAccountStatus) {
+		case int64(model.SpaceStatus_SpaceDeleted), int64(model.SpaceStatus_SpaceRemoving):
+		default:
+			continue
+		}
+		if id := record.Details.GetString(bundle.RelationKeyTargetSpaceId); id != "" {
+			ids[id] = struct{}{}
+		}
+	}
+	return ids, nil
 }
 
 // preloadExistingObjectStores opens every authoritative space's per-space DB
@@ -1050,6 +1206,9 @@ func (s *dsObjectStore) QueryCrossSpace(ctx context.Context, q database.Query) (
 }
 
 func (s *dsObjectStore) QueryCrossSpaceNoWait(ctx context.Context, q database.Query) ([]database.Record, bool, error) {
+	// the proto request has no form for the id tie-break; an in-process
+	// caller marks ctx instead
+	q.Sorts = database.RestoreIdTieBreak(ctx, q.Sorts)
 	// negative paging from the wire must not disable the per-space candidate
 	// bound (a negative limit reads as unlimited downstream)
 	if q.Offset < 0 {
@@ -1170,7 +1329,7 @@ func (s *dsObjectStore) QueryCrossSpaceNoWait(ctx context.Context, q database.Qu
 				skippedSpace.Store(true)
 				return nil
 			}
-			perSlot[i] = recordsWithSpaceId(items, store.SpaceId())
+			perSlot[i] = items
 			succeeded[i] = true
 			return nil
 		})
@@ -1182,18 +1341,18 @@ func (s *dsObjectStore) QueryCrossSpaceNoWait(ctx context.Context, q database.Qu
 		allStoresLoaded = false
 	}
 
-	var records []database.Record
+	var records []originRecord
 	queried := make([]spaceindex.Store, 0, len(candidates))
 	for i, store := range candidates {
 		if !succeeded[i] {
 			continue
 		}
 		queried = append(queried, store)
-		records = append(records, perSlot[i]...)
+		records = appendOrigin(records, perSlot[i], store.SpaceId())
 	}
 
 	s.sortMergedRecords(records, q, queried)
-	return paginateMerged(records, q), allStoresLoaded, nil
+	return paginateMerged(recordsWithSpaceId(records), q), allStoresLoaded, nil
 }
 
 // paginateMerged applies the caller's offset/limit to the merge-sorted record
@@ -1241,11 +1400,29 @@ func (s *dsObjectStore) queryCrossSpaceFulltext(ctx context.Context, q database.
 		budget = 2000
 	}
 
+	// a paged caller that asked for a total order (the id tie-break) must
+	// find the same candidates at every page size: one lookahead doc tells
+	// whether the budget cut split a score tie, whose tied docs the index
+	// picks by its own choice (spaceindex.SettledFulltextResults)
+	settle := needed > 0 && database.HasIdTieBreak(q.Sorts)
 	skipped := false
 	for {
-		matches, err := s.fts.Search("", q.TextQuery, budget, false)
+		ask := budget
+		if settle {
+			ask++
+		}
+		matches, err := s.fts.Search("", q.TextQuery, ask, false)
 		if err != nil {
 			return nil, false, fmt.Errorf("global fulltext search: %w", err)
+		}
+		indexExhausted := len(matches) < ask
+		// one ranking over every space: the tie spans the spaces too
+		settledAbove := math.Inf(-1)
+		if len(matches) > budget {
+			if boundary := spaceindex.MinDocScore(matches[:budget]); matches[budget].Score >= boundary && budget < 2000 {
+				settledAbove = boundary
+			}
+			matches = matches[:budget]
 		}
 
 		perSpace := make(map[string][]*ftsearch.DocumentMatch)
@@ -1262,29 +1439,28 @@ func (s *dsObjectStore) queryCrossSpaceFulltext(ctx context.Context, q database.
 		}
 		slices.Sort(spaceIds)
 
-		var records []database.Record
+		var records []originRecord
 		queried := make([]spaceindex.Store, 0, len(spaceIds))
 		for _, spaceId := range spaceIds {
 			if err := ctx.Err(); err != nil {
 				return nil, false, fmt.Errorf("cross-space fulltext: %w", err)
 			}
 			store := storeBySpace[spaceId]
-			items, err := s.resolveSpaceFulltext(store, q, perSpace[spaceId], needed)
+			items, err := s.resolveSpaceFulltext(store, q, perSpace[spaceId], settledAbove, needed)
 			if err != nil {
 				log.Error("cross-space fulltext: resolve space", zap.String("spaceId", spaceId), zap.Error(err))
 				skipped = true
 				continue
 			}
 			queried = append(queried, store)
-			records = append(records, items...)
+			records = appendOrigin(records, items, spaceId)
 		}
 
 		s.sortMergedRecords(records, q, queried)
 
 		pageFilled := needed == 0 || len(records) >= needed
-		indexExhausted := len(matches) < budget
 		if pageFilled || indexExhausted || budget >= 2000 {
-			return records, skipped, nil
+			return recordsWithSpaceId(records), skipped, nil
 		}
 		budget *= 2
 		if budget > 2000 {
@@ -1296,12 +1472,14 @@ func (s *dsObjectStore) queryCrossSpaceFulltext(ctx context.Context, q database.
 // resolveSpaceFulltext groups one space's doc matches into per-object results
 // and resolves them against the space's store (details, filters, injections,
 // final score). enforceMinScore is off: the matches carry no highlights, and
-// the near-zero-score gate needs them to decide fairly.
-func (s *dsObjectStore) resolveSpaceFulltext(store spaceindex.Store, q database.Query, matches []*ftsearch.DocumentMatch, needed int) ([]database.Record, error) {
+// the near-zero-score gate needs them to decide fairly. Only results scoring
+// above settledAbove are kept (spaceindex.SettledFulltextResults).
+func (s *dsObjectStore) resolveSpaceFulltext(store spaceindex.Store, q database.Query, matches []*ftsearch.DocumentMatch, settledAbove float64, needed int) ([]database.Record, error) {
 	results, err := spaceindex.GroupFulltextResults(matches, false)
 	if err != nil {
 		return nil, fmt.Errorf("group fulltext results: %w", err)
 	}
+	results = spaceindex.SettledFulltextResults(results, settledAbove)
 	arena := s.arenaPool.Get()
 	defer s.arenaPool.Put(arena)
 	filters, err := database.NewFilters(q, store, arena, &collate.Buffer{})
@@ -1314,7 +1492,7 @@ func (s *dsObjectStore) resolveSpaceFulltext(store spaceindex.Store, q database.
 	if err != nil {
 		return nil, fmt.Errorf("resolve fulltext candidates: %w", err)
 	}
-	return recordsWithSpaceId(items, store.SpaceId()), nil
+	return items, nil
 }
 
 // sortMergedRecords restores a global order over records merged from several
@@ -1322,39 +1500,80 @@ func (s *dsObjectStore) resolveSpaceFulltext(store spaceindex.Store, q database.
 // database.InjectDefaultOrder supplies the implicit score-first order of
 // fulltext queries and database.NewSetOrder the per-sort includeTime and
 // custom-order handling — without this the per-space cut and the merged
-// order disagree and offset paging duplicates and drops records. Relation
-// formats and option/object order maps are resolved across all queried
-// stores (an option or linked object lives only in its record's own space).
-// Ties end on the object id so the order is stable across calls.
-func (s *dsObjectStore) sortMergedRecords(records []database.Record, q database.Query, queried []spaceindex.Store) {
+// order disagree and offset paging duplicates and drops records. A plain
+// cut is merged on each record's store key under its own space's order; a
+// fulltext cut by Order.Compare, with relation formats and option/object
+// order maps resolved across all queried stores. Ties end on the object id
+// so the order is stable across calls. Each record is compared as its store
+// cut it: before its spaceId is filled in (recordsWithSpaceId), which an
+// older row lacks.
+func (s *dsObjectStore) sortMergedRecords(records []originRecord, q database.Query, queried []spaceindex.Store) {
 	if len(records) < 2 {
 		return
 	}
-	var order database.Order
+	byId := func(a, b originRecord) int {
+		return strings.Compare(a.record.Details.GetString(bundle.RelationKeyId), b.record.Details.GetString(bundle.RelationKeyId))
+	}
 	sorts := database.InjectDefaultOrder(q, q.Sorts)
-	if len(sorts) > 0 && len(queried) > 0 {
+	if len(sorts) == 0 || len(queried) == 0 {
+		slices.SortStableFunc(records, byId)
+		return
+	}
+	if q.TextQuery != "" {
+		// a fulltext cut is ordered in memory, by Order.Compare
 		arena := s.arenaPool.Get()
 		defer s.arenaPool.Put(arena)
-		order = database.NewSetOrder(unionOrderStore{stores: queried}, arena, &collate.Buffer{}, sorts)
+		order := database.NewSetOrder(unionOrderStore{stores: queried}, arena, &collate.Buffer{}, sorts)
+		slices.SortStableFunc(records, func(a, b originRecord) int {
+			return cmp.Or(order.Compare(a.record.Details, b.record.Details), byId(a, b))
+		})
+		return
 	}
-	slices.SortStableFunc(records, func(a, b database.Record) int {
-		if order != nil {
-			if comp := order.Compare(a.Details, b.Details); comp != 0 {
-				return comp
-			}
+	// a plain cut is the store's own sort, which Order.Compare does not
+	// always reproduce (a day-only date sort places an empty value
+	// differently): merge on the keys the store sorted by, each built with
+	// its own space's order. One order over all spaces would resolve an
+	// object or option a space does not hold from another space, and so
+	// reorder that space's cut
+	keyers := make(map[string]*database.SortKeyer, len(queried))
+	for _, store := range queried {
+		keyers[store.SpaceId()] = database.NewSortKeyer(store, sorts)
+	}
+	for i := range records {
+		if keyer := keyers[records[i].spaceId]; keyer != nil {
+			records[i].key = keyer.Key(records[i].record.Details)
 		}
-		return strings.Compare(a.Details.GetString(bundle.RelationKeyId), b.Details.GetString(bundle.RelationKeyId))
+	}
+	slices.SortStableFunc(records, func(a, b originRecord) int {
+		return cmp.Or(bytes.Compare(a.key, b.key), byId(a, b))
 	})
+}
+
+// originRecord is a record as its space's store returned it, with the space
+// it came from and, for a plain merge, its sort key.
+type originRecord struct {
+	spaceId string
+	record  database.Record
+	key     []byte
+}
+
+func appendOrigin(out []originRecord, records []database.Record, spaceId string) []originRecord {
+	for _, record := range records {
+		out = append(out, originRecord{spaceId: spaceId, record: record})
+	}
+	return out
 }
 
 // The origin is the queried store, including for older rows without spaceId.
 // Copy the details so this response decoration never changes cached records.
-func recordsWithSpaceId(records []database.Record, spaceId string) []database.Record {
-	for i := range records {
-		records[i].Details = records[i].Details.Copy()
-		records[i].Details.SetString(bundle.RelationKeySpaceId, spaceId)
+func recordsWithSpaceId(records []originRecord) []database.Record {
+	out := make([]database.Record, len(records))
+	for i, record := range records {
+		out[i] = record.record
+		out[i].Details = record.record.Details.Copy()
+		out[i].Details.SetString(bundle.RelationKeySpaceId, record.spaceId)
 	}
-	return records
+	return out
 }
 
 // unionOrderStore lets the merge's order builder resolve relation formats and
@@ -1364,6 +1583,13 @@ func recordsWithSpaceId(records []database.Record, spaceId string) []database.Re
 // delegate per store and concatenate.
 type unionOrderStore struct {
 	stores []spaceindex.Store
+}
+
+// NewUnionOrderStore returns the order store of several spaces: an order
+// built over it resolves relation formats, options and linked objects
+// across all of them, as the cross-space full-text merge does.
+func NewUnionOrderStore(stores []spaceindex.Store) database.ObjectStore {
+	return unionOrderStore{stores: stores}
 }
 
 func (u unionOrderStore) SpaceId() string {

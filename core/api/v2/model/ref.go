@@ -22,6 +22,7 @@ package v2model
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -58,6 +59,7 @@ var operations = map[string]operation{
 	OpGetSchema:            {"GET", "/v2/schemas/{kind}"},
 	OpSearchGlobal:         {"POST", "/v2/search"},
 	OpListSpaces:           {"GET", "/v2/spaces"},
+	OpStreamSpaces:         {"GET", "/v2/spaces/stream"},
 	OpCreateSpace:          {"POST", "/v2/spaces"},
 	OpGetSpace:             {"GET", "/v2/spaces/{space_id}"},
 	OpUpdateSpace:          {"PATCH", "/v2/spaces/{space_id}"},
@@ -80,12 +82,16 @@ var operations = map[string]operation{
 	OpHeadFile:             {"HEAD", "/v2/spaces/{space_id}/files/{file_id}/content"},
 	OpListMembers:          {"GET", "/v2/spaces/{space_id}/members"},
 	OpGetMemberMe:          {"GET", "/v2/spaces/{space_id}/members/me"},
+	OpGetSyncStatus:        {"GET", "/v2/spaces/{space_id}/sync"},
 	OpListObjects:          {"GET", "/v2/spaces/{space_id}/objects"},
 	OpCreateObject:         {"POST", "/v2/spaces/{space_id}/objects"},
 	OpDeleteObject:         {"DELETE", "/v2/spaces/{space_id}/objects/{object_id}"},
 	OpGetObject:            {"GET", "/v2/spaces/{space_id}/objects/{object_id}"},
 	OpPatchObject:          {"PATCH", "/v2/spaces/{space_id}/objects/{object_id}"},
 	OpRestoreObject:        {"POST", "/v2/spaces/{space_id}/objects/{object_id}/restore"},
+	OpListPublications:     {"GET", "/v2/spaces/{space_id}/publications"},
+	OpRemovePublication:    {"DELETE", "/v2/spaces/{space_id}/publications/{publication_id}"},
+	OpPublishObject:        {"POST", "/v2/spaces/{space_id}/objects/{object_id}/publish"},
 	OpCreateDiscussion:     {"POST", "/v2/spaces/{space_id}/objects/{object_id}/discussion"},
 	OpListProperties:       {"GET", "/v2/spaces/{space_id}/properties"},
 	OpCreateProperty:       {"POST", "/v2/spaces/{space_id}/properties"},
@@ -121,6 +127,7 @@ const (
 	OpGetSchema            = "get_schema"
 	OpSearchGlobal         = "search_global"
 	OpListSpaces           = "list_spaces"
+	OpStreamSpaces         = "stream_spaces"
 	OpCreateSpace          = "create_space"
 	OpGetSpace             = "get_space"
 	OpUpdateSpace          = "update_space"
@@ -143,12 +150,16 @@ const (
 	OpHeadFile             = "head_file"
 	OpListMembers          = "list_members"
 	OpGetMemberMe          = "get_member_me"
+	OpGetSyncStatus        = "get_sync_status"
 	OpListObjects          = "list_objects"
 	OpCreateObject         = "create_object"
 	OpDeleteObject         = "delete_object"
 	OpGetObject            = "get_object"
 	OpPatchObject          = "patch_object"
 	OpRestoreObject        = "restore_object"
+	OpListPublications     = "list_publications"
+	OpRemovePublication    = "remove_publication"
+	OpPublishObject        = "publish_object"
 	OpCreateDiscussion     = "create_discussion"
 	OpListProperties       = "list_properties"
 	OpCreateProperty       = "create_property"
@@ -246,7 +257,7 @@ func (r Ref) String() string {
 	// rendering does not depend on map iteration order
 	path := placeholder.ReplaceAllStringFunc(o.path, func(m string) string {
 		if value, ok := r.Params[m[1:len(m)-1]]; ok {
-			return value
+			return escapeBound(value, url.PathEscape)
 		}
 		return m
 	})
@@ -255,6 +266,21 @@ func (r Ref) String() string {
 
 // placeholder matches one `{name}` path parameter in an operation's path.
 var placeholder = regexp.MustCompile(`\{[a-z_]+\}`)
+
+// fillIn matches a value the caller is to fill in, such as <order_id>. It
+// renders as written: escaping it would hide what to put there.
+var fillIn = regexp.MustCompile(`^<[a-z_]+>$`)
+
+// escapeBound escapes a bound value for its slot, the way url.Values
+// encodes a query: a value is data (an id can arrive decoded from the very
+// request being answered), so a delimiter in it never changes the path or
+// the query a rendered reference addresses.
+func escapeBound(value string, escape func(string) string) string {
+	if fillIn.MatchString(value) {
+		return value
+	}
+	return escape(value)
+}
 
 // queryString renders the query parameters, keys sorted, or "".
 func (r Ref) queryString() string {
@@ -268,7 +294,7 @@ func (r Ref) queryString() string {
 	sort.Strings(keys)
 	parts := make([]string, len(keys))
 	for i, k := range keys {
-		parts[i] = k + "=" + r.Query[k]
+		parts[i] = url.QueryEscape(k) + "=" + escapeBound(r.Query[k], url.QueryEscape)
 	}
 	return "?" + strings.Join(parts, "&")
 }

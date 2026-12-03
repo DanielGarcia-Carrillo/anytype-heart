@@ -54,8 +54,9 @@ type (
 )
 
 var (
-	DetectFormat = codec.DetectFormat
-	SchemaJSON   = codec.SchemaJSON
+	DecodeLayoutWidthPercent = codec.DecodeLayoutWidthPercent
+	DetectFormat             = codec.DetectFormat
+	SchemaJSON               = codec.SchemaJSON
 	// The authoring subset (the format's §2g): the same format at the same
 	// version, narrowed to what an author composes from nothing. The API's
 	// create endpoints serve and enforce THIS, not the full backup grammar,
@@ -261,6 +262,12 @@ func Validate(data []byte) error {
 	return codec.Validate(data, codec.Options{})
 }
 
+// ValidateBeforeBinding checks a document before Heart resolves property names
+// in its destination space. Unmarshal completes the identity-dependent checks.
+func ValidateBeforeBinding(data []byte) error {
+	return codec.ValidateBeforeBinding(data, codec.Options{}, false)
+}
+
 // ValidateWarn checks a document and reports warning-grade issues through
 // onWarning. The external codec now carries this sink in Options.
 func ValidateWarn(data []byte, onWarning func(Issue)) error {
@@ -427,6 +434,23 @@ func RenderInlineText(text string, marks []*model.BlockContentTextMark) string {
 		}
 	}
 	return codec.RenderInlineText(text, external)
+}
+
+// RenderInlineTextChecked is RenderInlineText with the codec's resource
+// bound enforced: a link whose escaped destination exceeds the format bound
+// is an error rather than dropped, as Marshal reports it on a read.
+func RenderInlineTextChecked(text string, marks []*model.BlockContentTextMark) (string, error) {
+	external := make([]*externalmodel.BlockContentTextMark, len(marks))
+	for i, mark := range marks {
+		if mark == nil {
+			continue
+		}
+		external[i] = &externalmodel.BlockContentTextMark{}
+		if err := transcode(mark, external[i]); err != nil {
+			return "", err
+		}
+	}
+	return codec.RenderInlineTextChecked(text, external)
 }
 
 // ToExternalSnapshot and FromExternalSnapshot use the shared AnyBlock v1

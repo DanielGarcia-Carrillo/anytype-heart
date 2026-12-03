@@ -8,6 +8,7 @@ package v2service
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -25,7 +26,8 @@ import (
 // LIVE spaces only (isLiveSpaceView, the predicate shared with GET-one and
 // the global-search fan-out): a deleted or left space's row is
 // indistinguishable from a live one, and an agent picking it would write
-// into a space that can never load. The row carries description too — it
+// into a space that can never load. A space that is still loading on this
+// device is live and listed. The row carries description too — it
 // sits in the same record for free, and withholding it forced a 1+N of
 // GET-one calls on the canonical "list my spaces, pick one" trace.
 //
@@ -60,7 +62,7 @@ func (s *Service) ListSpaces(ctx context.Context, offset, limit int) (rows []v2m
 
 // liveSpaceRows is the ONE enumeration of the spaces a caller can SEE: the
 // tech space's space views, filtered to live ones (isLiveSpaceView) and
-// intersected with the ctx grant, sorted by full id. Every surface that
+// intersected with the ctx grant, sorted by full id (visibleSpaces). Every surface that
 // needs the caller's space set reads it here — the spaces list, the
 // global-search fan-out (spaceRefs), whoami's name resolution and the
 // §8.35 short-reference census and resolution — so the set a short
@@ -77,28 +79,77 @@ func (s *Service) liveSpaceRows(ctx context.Context) ([]v2model.SpaceRow, error)
 
 // liveSpaceRowsWithGrantInfo also reports whether the grant hid any live
 // user spaces. Their identities and count remain outside the response.
+//
+// It is the store query plus visibleSpaces. Each record is projected to
+// spaceViewKeys first — the keys the spaces stream subscribes with — so the
+// definition cannot start reading a detail the stream does not carry.
 func (s *Service) liveSpaceRowsWithGrantInfo(ctx context.Context) ([]v2model.SpaceRow, bool, error) {
-	grant := util.ApiGrantFromCtx(ctx)
-	records, err := s.store.SpaceIndex(s.techSpaceId).Query(database.Query{
-		Filters: []database.FilterRequest{{
-			RelationKey: bundle.RelationKeyResolvedLayout,
-			Condition:   model.BlockContentDataviewFilter_Equal,
-			Value:       domain.Int64(int64(model.ObjectType_spaceView)),
-		}},
-	})
+	records, err := s.store.SpaceIndex(s.techSpaceId).Query(database.Query{Filters: spaceViewFilters()})
 	if err != nil {
 		return nil, false, fmt.Errorf("query space views: %w", err)
 	}
+	views := make([]*domain.Details, len(records))
+	for i, record := range records {
+		views[i] = record.Details.CopyOnlyKeys(spaceViewKeys...)
+	}
+	rows, hasNotGrantedSpaces := visibleSpaces(views, util.ApiGrantFromCtx(ctx), s.techSpaceId)
+	return rows, hasNotGrantedSpaces, nil
+}
 
-	rows := make([]v2model.SpaceRow, 0, len(records))
+// spaceViewKeys are the details the definition of a visible space reads —
+// identity, target, the three statuses and the served row — and nothing
+// else. The list projects its records to them and the spaces stream
+// subscribes with them.
+var spaceViewKeys = []domain.RelationKey{
+	bundle.RelationKeyId,
+	bundle.RelationKeyTargetSpaceId,
+	bundle.RelationKeySpaceLocalStatus,
+	bundle.RelationKeySpaceAccountStatus,
+	bundle.RelationKeySpaceRemoteStatus,
+	bundle.RelationKeyName,
+	bundle.RelationKeyDescription,
+	bundle.RelationKeyIconImage,
+}
+
+// spaceViewFilters is the query both the list and the spaces stream start
+// from: every space view of the tech space. The store adds its default
+// filters (not archived, not deleted) on both paths.
+func spaceViewFilters() []database.FilterRequest {
+	return []database.FilterRequest{{
+		RelationKey: bundle.RelationKeyResolvedLayout,
+		Condition:   model.BlockContentDataviewFilter_Equal,
+		Value:       domain.Int64(int64(model.ObjectType_spaceView)),
+	}}
+}
+
+// visibleSpaces is the ONE definition of the spaces a key can see
+// (APIV2_SPACE_STREAM.md §3.2): of the given space views, the live ones
+// (spaceViewState) the grant admits, one row per target space, sorted by full
+// id — and whether the grant hid any live user space. The list calls it with
+// the views it just queried; the spaces stream calls it with its view map
+// after every change.
+//
+// It is pure. The grant is a PARAMETER, never read from a context: the
+// stream's grant changes while it is open, and a helper reading the request
+// context would keep serving the grant the stream was opened with.
+//
+// Between two live, granted views of one target the first by VIEW ID names
+// the row. A view id is derived from its space, so two views of one target
+// exist only in damaged data; the rule is what makes the answer the same for
+// every input order (the stream's map has none).
+func visibleSpaces(views []*domain.Details, grant *util.ApiGrant, techSpaceId string) (rows []v2model.SpaceRow, hasNotGrantedSpaces bool) {
+	ordered := append([]*domain.Details(nil), views...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].GetString(bundle.RelationKeyId) < ordered[j].GetString(bundle.RelationKeyId)
+	})
+	rows = make([]v2model.SpaceRow, 0, len(ordered))
 	seen := map[string]bool{}
-	hasNotGrantedSpaces := false
-	for _, record := range records {
-		id := record.Details.GetString(bundle.RelationKeyTargetSpaceId)
+	for _, view := range ordered {
+		id := view.GetString(bundle.RelationKeyTargetSpaceId)
 		if id == "" || seen[id] {
 			continue
 		}
-		if !isLiveSpaceView(record.Details) {
+		if !isLiveSpaceView(view) {
 			continue
 		}
 		// The same shared check the route gate and the ensureSpaceGranted
@@ -110,8 +161,8 @@ func (s *Service) liveSpaceRowsWithGrantInfo(ctx context.Context) ([]v2model.Spa
 		// did, ListSpaces and whoami would advertise a space the gate
 		// refuses — the mirror/gate divergence the anti-drift test exists
 		// to catch.
-		if grant != nil && util.SpaceGrantRefusal(grant, id, s.techSpaceId) != "" {
-			if id != s.techSpaceId {
+		if grant != nil && util.SpaceGrantRefusal(grant, id, techSpaceId) != "" {
+			if id != techSpaceId {
 				hasNotGrantedSpaces = true
 			}
 			continue
@@ -119,13 +170,28 @@ func (s *Service) liveSpaceRowsWithGrantInfo(ctx context.Context) ([]v2model.Spa
 		seen[id] = true
 		rows = append(rows, v2model.SpaceRow{
 			Id:          id,
-			Name:        record.Details.GetString(bundle.RelationKeyName),
-			Description: record.Details.GetString(bundle.RelationKeyDescription),
-			IconImage:   record.Details.GetString(bundle.RelationKeyIconImage),
+			Name:        view.GetString(bundle.RelationKeyName),
+			Description: view.GetString(bundle.RelationKeyDescription),
+			IconImage:   view.GetString(bundle.RelationKeyIconImage),
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Id < rows[j].Id })
-	return rows, hasNotGrantedSpaces, nil
+	return rows, hasNotGrantedSpaces
+}
+
+func activeMemberFilters() []database.FilterRequest {
+	return []database.FilterRequest{
+		{
+			RelationKey: bundle.RelationKeyResolvedLayout,
+			Condition:   model.BlockContentDataviewFilter_Equal,
+			Value:       domain.Int64(int64(model.ObjectType_participant)),
+		},
+		{
+			RelationKey: bundle.RelationKeyParticipantStatus,
+			Condition:   model.BlockContentDataviewFilter_Equal,
+			Value:       domain.Int64(int64(model.ParticipantStatus_Active)),
+		},
+	}
 }
 
 // ListMembers returns minimal member rows (active participants) — agents
@@ -135,22 +201,11 @@ func (s *Service) ListMembers(ctx context.Context, spaceId string, offset, limit
 		return nil, 0, false, err
 	}
 	records, total, err := s.store.SpaceIndex(spaceId).QueryAndCount(database.Query{
-		Filters: []database.FilterRequest{
-			{
-				RelationKey: bundle.RelationKeyResolvedLayout,
-				Condition:   model.BlockContentDataviewFilter_Equal,
-				Value:       domain.Int64(int64(model.ObjectType_participant)),
-			},
-			{
-				RelationKey: bundle.RelationKeyParticipantStatus,
-				Condition:   model.BlockContentDataviewFilter_Equal,
-				Value:       domain.Int64(int64(model.ParticipantStatus_Active)),
-			},
-		},
-		Sorts: []database.SortRequest{{
+		Filters: activeMemberFilters(),
+		Sorts: database.WithIdTieBreak([]database.SortRequest{{
 			RelationKey: bundle.RelationKeyName,
 			Type:        model.BlockContentDataviewSort_Asc,
-		}},
+		}}),
 		Offset: offset,
 		Limit:  limit + 1,
 	})
@@ -185,11 +240,19 @@ func (s *Service) GetMemberMe(ctx context.Context, spaceId string) (v2model.Memb
 	if err := s.ensureSpace(ctx, spaceId); err != nil {
 		return v2model.MemberRow{}, err
 	}
-	if s.accountId == "" {
+	row := s.indexedMemberMe(spaceId)
+	if row.Identity == "" {
 		return v2model.MemberRow{}, v2model.NotFound(
 			"the caller's account identity is not available on this server",
 			v2model.Issue{Message: "the server holds no account identity to answer with"}.
 				Hintf("list members with %s instead", v2model.RefListMembers(spaceId)))
+	}
+	return row, nil
+}
+
+func (s *Service) indexedMemberMe(spaceId string) v2model.MemberRow {
+	if s.accountId == "" {
+		return v2model.MemberRow{}
 	}
 	row := v2model.MemberRow{
 		Id:       domain.NewParticipantId(spaceId, s.accountId),
@@ -202,7 +265,7 @@ func (s *Service) GetMemberMe(ctx context.Context, spaceId string) (v2model.Memb
 		row.IconImage = details.GetString(bundle.RelationKeyIconImage)
 		row.Role = memberRole(model.ParticipantPermissions(details.GetInt64(bundle.RelationKeyParticipantPermissions)))
 	}
-	return row, nil
+	return row
 }
 
 // memberRole maps participant permissions to the API role vocabulary
@@ -227,47 +290,36 @@ func (s *Service) ListTypes(ctx context.Context, spaceId string, offset, limit i
 	if err := s.ensureSpace(ctx, spaceId); err != nil {
 		return nil, 0, false, err
 	}
-	records, total, err := s.store.SpaceIndex(spaceId).QueryAndCount(database.Query{
-		// live filters: a UI-deleted (uninstalled) type must not list — the
-		// §7.5-requirement-2 corpse policy (keys.go)
-		Filters: append(liveTypeFilters(),
-			database.FilterRequest{
-				RelationKey: bundle.RelationKeyIsHidden,
-				Condition:   model.BlockContentDataviewFilter_NotEqual,
-				Value:       domain.Bool(true),
-			}),
-		Sorts: []database.SortRequest{{
+	// one read of the live types serves the rows and the spelling sets,
+	// which count hidden types too, and it is paged here: a record without a
+	// valid unique key serves no row, so it must not count toward total or
+	// has_more (a space holds few types). Live filters: a UI-deleted
+	// (uninstalled) type must not list — the §7.5-requirement-2 corpse
+	// policy (keys.go)
+	records, err := s.store.SpaceIndex(spaceId).Query(database.Query{
+		Filters: liveTypeFilters(),
+		Sorts: database.WithIdTieBreak([]database.SortRequest{{
 			RelationKey: bundle.RelationKeyName,
 			Type:        model.BlockContentDataviewSort_Asc,
-		}},
-		Offset: offset,
-		Limit:  limit + 1,
+		}}),
 	})
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("query types in space %s: %w", spaceId, err)
 	}
-
-	hasMore := len(records) > limit
-	if hasMore {
-		records = records[:limit]
-	}
-	liveEntries, err := s.liveTypes(spaceId)
-	if err != nil {
-		return nil, 0, false, err
-	}
-	keyTaken, slugHolders := servedTypeKeySets(liveEntries)
-	rows := make([]v2model.TypeRow, 0, len(records))
-	for _, record := range records {
-		key, err := domain.GetTypeKeyFromRawUniqueKey(record.Details.GetString(bundle.RelationKeyUniqueKey))
-		if err != nil {
+	entries := typeEntriesOf(records)
+	keyTaken, slugHolders := servedTypeKeySets(entries)
+	rows := make([]v2model.TypeRow, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Hidden {
 			continue
 		}
 		rows = append(rows, v2model.TypeRow{
-			Key:  servedTypeKeyOf(string(key), record.Details.GetString(bundle.RelationKeyApiObjectKey), keyTaken, slugHolders),
-			Name: record.Details.GetString(bundle.RelationKeyName),
+			Key:  servedTypeKeyOf(entry.Key, entry.Slug, keyTaken, slugHolders),
+			Name: entry.Name,
 		})
 	}
-	return rows, total, hasMore, nil
+	page, hasMore := pagination.Paginate(rows, offset, limit)
+	return page, len(rows), hasMore, nil
 }
 
 // GetType returns the kind:"object_type" AnyBlock document for one type key,
@@ -279,10 +331,12 @@ func (s *Service) GetType(ctx context.Context, spaceId, typeKey string, q Object
 	if err := s.ensureSpace(ctx, spaceId); err != nil {
 		return nil, "", err
 	}
-	entry, err := s.requireLiveType(spaceId, typeKey, "/key", errKeysFor(ctx))
+	// the route parameter is the member the caller wrote
+	entry, err := s.requireLiveType(spaceId, typeKey, "type", errKeysFor(ctx))
 	if err != nil {
 		return nil, "", err
 	}
+	q.noLink = true
 	return s.GetObject(ctx, spaceId, entry.Id, q)
 }
 
@@ -291,52 +345,41 @@ func (s *Service) ListProperties(ctx context.Context, spaceId string, offset, li
 	if err := s.ensureSpace(ctx, spaceId); err != nil {
 		return nil, 0, false, err
 	}
-	records, total, err := s.store.SpaceIndex(spaceId).QueryAndCount(database.Query{
-		// live filters: a UI-deleted (uninstalled) property still carried the
-		// relation layout and passed every filter here — the §2.3-6 defect;
-		// the corpse policy excludes it (keys.go)
-		Filters: append(livePropertyFilters(),
-			database.FilterRequest{
-				RelationKey: bundle.RelationKeyIsHidden,
-				Condition:   model.BlockContentDataviewFilter_NotEqual,
-				Value:       domain.Bool(true),
-			}),
-		Sorts: []database.SortRequest{{
+	// one read of the live properties serves the rows and the spelling
+	// sets, which count hidden properties too, and it is paged here: a
+	// record without a relation key serves no row, so it must not count
+	// toward total or has_more (a space holds few properties). Live filters:
+	// a UI-deleted (uninstalled) property still carried the relation layout
+	// and passed every filter here — the §2.3-6 defect; the corpse policy
+	// excludes it (keys.go)
+	records, err := s.store.SpaceIndex(spaceId).Query(database.Query{
+		Filters: livePropertyFilters(),
+		Sorts: database.WithIdTieBreak([]database.SortRequest{{
 			RelationKey: bundle.RelationKeyName,
 			Type:        model.BlockContentDataviewSort_Asc,
-		}},
-		Offset: offset,
-		Limit:  limit + 1,
+		}}),
 	})
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("query properties in space %s: %w", spaceId, err)
 	}
-
-	hasMore := len(records) > limit
-	if hasMore {
-		records = records[:limit]
-	}
 	// the served spelling (§7.5a): a BSON-keyed property answers to its
 	// slug, so the slug is what the row advertises — iff it round-trips
 	// (servedKey); the count maps come from the full live set, not the page
-	liveEntries, err := s.liveProperties(spaceId)
-	if err != nil {
-		return nil, 0, false, err
-	}
-	keyTaken, slugHolders := servedPropertyKeySets(liveEntries)
-	rows := make([]v2model.PropertyRow, 0, len(records))
-	for _, record := range records {
-		key := record.Details.GetString(bundle.RelationKeyRelationKey)
-		if key == "" {
+	entries := propertyEntriesOf(records)
+	keyTaken, slugHolders := servedPropertyKeySets(entries)
+	rows := make([]v2model.PropertyRow, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Hidden {
 			continue
 		}
 		rows = append(rows, v2model.PropertyRow{
-			Key:    servedKey(key, record.Details.GetString(bundle.RelationKeyApiObjectKey), keyTaken, slugHolders),
-			Name:   record.Details.GetString(bundle.RelationKeyName),
-			Format: anyblockjson.FormatName(model.RelationFormat(record.Details.GetInt64(bundle.RelationKeyRelationFormat))),
+			Key:    servedKey(entry.Key, entry.Slug, keyTaken, slugHolders),
+			Name:   entry.Name,
+			Format: anyblockjson.FormatName(entry.Format),
 		})
 	}
-	return rows, total, hasMore, nil
+	page, hasMore := pagination.Paginate(rows, offset, limit)
+	return page, len(rows), hasMore, nil
 }
 
 // ListPropertyOptions returns the option names (+color) of one
@@ -352,22 +395,21 @@ func (s *Service) ListPropertyOptions(ctx context.Context, spaceId, propertyKey,
 	if err != nil {
 		return nil, 0, false, err
 	}
-	options, err := s.store.SpaceIndex(spaceId).ListRelationOptions(domain.RelationKey(entry.Key))
+	// option order (relationutils.CompareOptionOrder), the order the app shows them in and
+	// the order the creating request listed them in: by orderId, options
+	// without one last, ties by name. The store returns options in no defined
+	// order, and a page is a slice of this one.
+	options, err := s.optionsInOptionOrder(spaceId, entry.Key)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("list options of property %s: %w", propertyKey, err)
 	}
-
+	options = slices.DeleteFunc(options, func(option *model.RelationOption) bool {
+		return prefix != "" && !strings.HasPrefix(strings.ToLower(option.Text), strings.ToLower(prefix))
+	})
 	rows := make([]v2model.OptionRow, 0, len(options))
 	for _, option := range options {
-		if option == nil {
-			continue
-		}
-		if prefix != "" && !strings.HasPrefix(strings.ToLower(option.Text), strings.ToLower(prefix)) {
-			continue
-		}
 		rows = append(rows, v2model.OptionRow{Name: option.Text, Color: option.Color})
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
 
 	total := len(rows)
 	page, hasMore := pagination.Paginate(rows, offset, limit)

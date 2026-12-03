@@ -321,6 +321,95 @@ func TestCreateObjectFromSnapshotTemplate(t *testing.T) {
 		assert.Equal(t, int64(model.ObjectOrigin_api), created.Details().GetInt64(bundle.RelationKeyOrigin))
 	})
 
+	t.Run("a request's icon replaces the template's whole, and none keeps it", func(t *testing.T) {
+		named := map[domain.RelationKey]domain.Value{
+			bundle.RelationKeyIconName:   domain.String("book"),
+			bundle.RelationKeyIconOption: domain.Int64(3),
+		}
+		for _, tc := range []struct {
+			name     string
+			template map[domain.RelationKey]domain.Value
+			sent     map[string]*types.Value
+			want     map[domain.RelationKey]domain.Value
+		}{
+			{
+				name:     "an emoji replaces a named, coloured icon",
+				template: named,
+				sent:     map[string]*types.Value{bundle.RelationKeyIconEmoji.String(): pbtypes.String("🎯")},
+				want:     map[domain.RelationKey]domain.Value{bundle.RelationKeyIconEmoji: domain.String("🎯")},
+			},
+			{
+				name:     "an image replaces an image the template service merged it with",
+				template: map[domain.RelationKey]domain.Value{bundle.RelationKeyIconImage: domain.StringList([]string{"image-a"})},
+				sent:     map[string]*types.Value{bundle.RelationKeyIconImage.String(): pbtypes.StringList([]string{"image-b"})},
+				want:     map[domain.RelationKey]domain.Value{bundle.RelationKeyIconImage: domain.StringList([]string{"image-b"})},
+			},
+			{
+				name:     "no icon keeps the template's",
+				template: named,
+				sent:     map[string]*types.Value{},
+				want:     named,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// given: the template service merges details key by key, and
+				// a file relation's lists are joined (templateimpl), so
+				// without the replacement the template's icon would stay
+				// beside the request's, or ahead of it in one list
+				fx := newCreateAdapterFixture(t)
+				fx.space.EXPECT().GetTypeIdByKey(mock.Anything, domain.TypeKey("memo")).Return("type-memo", nil)
+				fx.templates.EXPECT().CreateTemplateStateWithDetails(mock.Anything).
+					RunAndReturn(func(req template.CreateTemplateRequest) (*state.State, error) {
+						st := templateState(t, "tpl-weekly", "intro")
+						for key, value := range tc.template {
+							st.SetDetail(key, value)
+						}
+						for key, value := range req.Details.Iterate() {
+							if key == bundle.RelationKeyIconImage {
+								merged := append(st.Details().GetStringList(key), value.StringList()...)
+								st.SetDetail(key, domain.StringList(merged))
+								continue
+							}
+							st.SetDetail(key, value)
+						}
+						return st, nil
+					})
+				var created *state.State
+				fx.creator.EXPECT().CreateSmartBlockFromStateInSpace(mock.Anything, mock.Anything, []domain.TypeKey{"memo"}, mock.Anything).
+					RunAndReturn(func(_ context.Context, _ clientspace.Space, _ []domain.TypeKey, st *state.State) (string, *domain.Details, error) {
+						created = st
+						return "obj1", nil, nil
+					})
+				snapshot := memoSnapshot()
+				for key, value := range tc.sent {
+					snapshot.Details.Fields[key] = value
+				}
+
+				// when
+				_, err := fx.CreateObjectFromSnapshot(context.Background(), "space1", snapshot, "tpl-weekly")
+
+				// then: the merged state the object is created from holds
+				// exactly the wanted icon details
+				require.NoError(t, err)
+				require.NotNil(t, created)
+				details := created.Details()
+				for _, key := range []domain.RelationKey{
+					bundle.RelationKeyIconEmoji, bundle.RelationKeyIconImage,
+					bundle.RelationKeyIconName, bundle.RelationKeyIconOption,
+				} {
+					want, wanted := tc.want[key]
+					got, has := details.TryGet(key)
+					if !wanted {
+						assert.False(t, has, "%s should be cleared, holds %v", key, got)
+						continue
+					}
+					assert.True(t, want.Equal(got), "%s: want %v, got %v", key, want, got)
+				}
+				assert.Equal(t, []string{"intro", "p1"}, created.Pick(created.RootId()).Model().ChildrenIds)
+			})
+		}
+	})
+
 	t.Run("a template that cannot be built fails the create rather than silently emptying it", func(t *testing.T) {
 		// given
 		fx := newCreateAdapterFixture(t)
@@ -454,10 +543,11 @@ func TestMergeDocumentIntoTemplateRootAttributes(t *testing.T) {
 		// given
 		base := templateState(t, "tplRoot", "intro")
 		base.Get("tplRoot").Model().BackgroundColor = "grey"
+		base.Get("tplRoot").Model().Fields = &types.Struct{Fields: map[string]*types.Value{"width": pbtypes.Float64(0.75)}}
 		doc := docState(t, "docRoot", "p1")
 		docRoot := doc.Get("docRoot").Model()
 		docRoot.BackgroundColor = "red"
-		docRoot.Fields = &types.Struct{Fields: map[string]*types.Value{"width": pbtypes.Float64(0.5)}}
+		docRoot.Fields = &types.Struct{Fields: map[string]*types.Value{"width": pbtypes.Float64(0)}}
 
 		// when
 		mergeDocumentIntoTemplate(base, doc)
@@ -465,17 +555,20 @@ func TestMergeDocumentIntoTemplateRootAttributes(t *testing.T) {
 		// then
 		root := base.Pick(base.RootId()).Model()
 		assert.Equal(t, "red", root.BackgroundColor, "the caller said something; the template's value was a default")
-		assert.Equal(t, 0.5, pbtypes.GetFloat64(root.Fields, "width"))
+		require.Contains(t, root.Fields.GetFields(), "width")
+		assert.Equal(t, 0.0, pbtypes.GetFloat64(root.Fields, "width"))
 	})
 
 	t.Run("a document that sets nothing leaves the template's root alone", func(t *testing.T) {
 		base := templateState(t, "tplRoot", "intro")
 		base.Get("tplRoot").Model().BackgroundColor = "grey"
+		base.Get("tplRoot").Model().Fields = &types.Struct{Fields: map[string]*types.Value{"width": pbtypes.Float64(0.75)}}
 		doc := docState(t, "docRoot", "p1")
 
 		mergeDocumentIntoTemplate(base, doc)
 
 		assert.Equal(t, "grey", base.Pick(base.RootId()).Model().BackgroundColor)
+		assert.Equal(t, 0.75, pbtypes.GetFloat64(base.Pick(base.RootId()).Model().Fields, "width"))
 	})
 }
 

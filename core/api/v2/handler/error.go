@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -23,6 +24,9 @@ func RespondError(c *gin.Context, err error) {
 	var v2Err *v2model.Error
 	if !errors.As(err, &v2Err) {
 		v2Err = v2model.NewError(http.StatusInternalServerError, v2model.CodeInternalError, err.Error())
+	}
+	if v2Err.RetryAfterSeconds > 0 {
+		c.Header("Retry-After", strconv.Itoa(v2Err.RetryAfterSeconds))
 	}
 	c.AbortWithStatusJSON(v2Err.Status, echoSpaceRef(c, v2Err))
 }
@@ -159,9 +163,13 @@ func decodeStrictJSONBody(c *gin.Context, into any, hint v2model.Hint, maxBody i
 	if err := dec.Decode(into); err != nil {
 		issue := v2model.Issue{Message: err.Error()}.WithHint(hint)
 		if field, ok := unknownFieldName(err); ok {
-			issue.Path = "/" + field
+			issue.Path = v2model.MemberPointer(field)
 		}
 		RespondError(c, v2model.ValidationFailed("invalid request body", issue))
+		return false
+	}
+	if len(bytes.TrimSpace(body[dec.InputOffset():])) != 0 {
+		RespondError(c, v2model.ValidationFailed("provide a single JSON request body"))
 		return false
 	}
 	return true

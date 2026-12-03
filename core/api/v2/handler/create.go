@@ -88,7 +88,7 @@ func respondV2Create(c *gin.Context, result *v2model.CreateResult, createdStatus
 // CreateObjectHandler creates an object from an AnyBlock document or the shortcut
 //
 //	@Summary		Create an object
-//	@Description	A select value naming an option the property does not hold is refused unless `create_missing_options=true` is set. An unknown type or property key is rejected. The body is a full AnyBlock document or the shortcut {type, name, properties, markdown}; a document-only member such as `blocks` picks the document. `template` starts the object from one; absent, the type's `default_template` applies.
+//	@Description	Send an AnyBlock document or the shortcut {type, name, icon, properties, markdown, layout_width_percent}. Members such as `blocks` select the document form. `template` picks a template; omitted, the type's `default_template` applies unless you send a body. New select options require `create_missing_options=true`. Give it a body worth opening: sections under headings, with lists.
 //	@Id				create_object
 //	@Tags			Objects
 //	@Accept			json
@@ -150,14 +150,14 @@ func CreateTemplateHandler(s *v2service.Service) gin.HandlerFunc {
 // CreateTypeHandler creates a type from a kind:"object_type" document
 //
 //	@Summary		Create a type
-//	@Description	A `property_definitions` entry naming a property that does not exist creates it alongside the type. The body is either the flat type body or an AnyBlock document with kind "object_type"; `kind` or `type_settings` picks the document form.
+//	@Description	A `property_definitions` entry naming an unknown property creates it, with the options it lists. The body is the flat type body or an AnyBlock document with kind "object_type" (`kind` or `type_settings` picks it). A type's own views are where its objects are browsed: add a kanban grouped by its status and a table of its useful fields with update_type insert_view.
 //	@Id				create_type
 //	@Tags			Types
 //	@Accept			json
 //	@Produce		json
 //	@Param			space_id				path		string					true	"Space id, from GET /v2/spaces"
 //	@Param			dry_run					query		bool					false	"Validate and report without committing"
-//	@Param			create_missing_options	query		bool					false	"Create select options for names the property does not hold yet (default false: an unmatched name is refused)"
+//	@Param			create_missing_options	query		bool					false	"Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)"
 //	@Param			body					body		object					true	"The flat type body, or the type as an AnyBlock document"
 //	@Success		201						{object}	v2model.CreateResult	"Created type id + key"
 //	@Failure		400						{object}	v2model.Error			"Validation failure"
@@ -190,7 +190,7 @@ func CreateTypeHandler(s *v2service.Service) gin.HandlerFunc {
 //	@Param			space_id				path		string					true	"Space id, from GET /v2/spaces"
 //	@Param			type					path		string					true	"Type key, from GET /v2/spaces/{space_id}/types"
 //	@Param			dry_run					query		bool					false	"Validate and report without committing"
-//	@Param			create_missing_options	query		bool					false	"Create select options for names the property does not hold yet (default false: an unmatched name is refused)"
+//	@Param			create_missing_options	query		bool					false	"Create options for names an existing select property lacks (default false: refused; a new property's declared options need no flag)"
 //	@Param			body					body		object					true	"The fields of the type to change, or an ops envelope"
 //	@Success		200						{object}	v2model.CreateResult	"Updated type"
 //	@Failure		404						{object}	v2model.Error			"Type not found"
@@ -397,7 +397,7 @@ func CreateCollectionHandler(s *v2service.Service) gin.HandlerFunc {
 // UploadFileHandler uploads a file (multipart or URL)
 //
 //	@Summary		Upload a file
-//	@Description	Send multipart/form-data with a `file` field, or JSON {"url": …}. A source that refuses the fetch, or a URL that cannot be fetched, is a 400 naming /url; only a genuine server fault answers 500. The id that comes back is the one file blocks, image blocks and icon_image values reference.
+//	@Description	Send multipart/form-data field `file` or JSON {"url":…}. Failed or refused fetches return 400 at /url. Only server faults return 500. Use the returned id in file and image blocks and icon_image. `storage` includes this file in the space's quota. With over_limit=true, backup waits for room. Multipart dry runs check fit before upload.
 //	@Id				upload_file
 //	@Tags			Files
 //	@Accept			multipart/form-data,json
@@ -530,14 +530,15 @@ func SchemaIndexHandler(s *v2service.Service) gin.HandlerFunc {
 	}
 }
 
-// SchemaKindHandler serves one kind's schema + worked example
+// SchemaKindHandler serves one kind's schema + worked example, or a guide's
+// markdown (kind guide)
 //
 //	@Summary	Get a schema
 //	@Id			get_schema
 //	@Tags		Schemas
 //	@Produce	json
-//	@Param		kind	path		string				true	"Schema kind, as listed by GET /v2/schemas"
-//	@Success	200		{object}	v2model.SchemaEntry	"Schema + example"
+//	@Param		kind	path		string				true	"Schema kind, as listed by GET /v2/schemas; guide: how to build for someone"
+//	@Success	200		{object}	v2model.SchemaEntry	"Schema + example, or a guide's markdown"
 //	@Failure	404		{object}	v2model.Error		"Unknown kind"
 //	@Security	bearerauth
 //	@Router		/v2/schemas/{kind} [get]
@@ -559,7 +560,7 @@ func SchemaKindHandler(s *v2service.Service) gin.HandlerFunc {
 //	@Id				get_op_schema
 //	@Tags			Schemas
 //	@Produce		json
-//	@Param			op	path		string				true	"Op name: set_properties, set_type, update_block, replace_subtree, insert_blocks, move_block, delete_block, replace_text, set_cell, update_view, insert_view, move_view, delete_view, add_items, remove_items"
+//	@Param			op	path		string				true	"Op name: set_properties, set_layout_width, set_type, update_block, replace_subtree, insert_blocks, move_block, delete_block, replace_text, set_cell, update_view, insert_view, move_view, delete_view, add_items, remove_items"
 //	@Success		200	{object}	v2model.SchemaEntry	"Schema + example"
 //	@Failure		404	{object}	v2model.Error		"Unknown op"
 //	@Security		bearerauth
