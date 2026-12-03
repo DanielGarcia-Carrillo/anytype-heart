@@ -2084,6 +2084,33 @@ func TestPatchObject(t *testing.T) {
 			"a property-only batch must not demand the Blocks axis")
 	})
 
+	t.Run("a page archived after the initial read returns a restore hint", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(editRead(t, editEmptyDoc), nil)
+		fx.mutatorMock.EXPECT().MutateObject(mock.Anything, testSpaceId, "obj1", apicore.EditNeeds{Details: true}, mock.Anything).
+			Return(nil, &apicore.ObjectArchivedError{SbType: model.SmartBlockType_Page})
+
+		_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_layout_width","layout_width_percent":175}`), "", false, true)
+
+		require.Equal(t, v2model.ObjectArchived(testSpaceId, "obj1", true, false), v2Err(t, err))
+	})
+
+	t.Run("previewing a width edit on a collection leaves its root unchanged", func(t *testing.T) {
+		fx := newV2Fixture(t)
+		read := editRead(t, editCollectionDoc)
+		read.BlocksRefused = blocksRefusedProduction()
+		fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").Return(read, nil)
+
+		result, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+			patchBody(`{"op":"set_layout_width","layout_width_percent":175}`), "", true, true)
+
+		require.NoError(t, err)
+		require.True(t, result.DryRun)
+		require.True(t, result.DiffStats.LayoutWidthChanged)
+		require.NotContains(t, read.Snapshot.Blocks[0].Fields.GetFields(), "width")
+	})
+
 	t.Run("M1: a blocks-restricted object still refuses a block op, naming it", func(t *testing.T) {
 		fx := newV2Fixture(t)
 		read := editRead(t, editBaseDoc)
@@ -2392,6 +2419,37 @@ func TestPatchObject(t *testing.T) {
 		assert.Contains(t, apiErr.Issues[0].Hint, "create_missing_options=true")
 	})
 
+	t.Run("an unmatched option's refusal is worded for the caller's run, not the probe's", func(t *testing.T) {
+		// the pre-lock probe always resolves dry, so it never writes; the
+		// refusal it raises still speaks for the request: a real PATCH gets
+		// the real resend, a preview the preview's
+		options := v2model.RefListPropertyOptions(testSpaceId, "severity")
+		for _, tc := range []struct {
+			dryRun bool
+			want   v2model.Issue
+		}{
+			{want: v2model.Issue{Path: "ops[0].set.severity", Message: `property "severity" has no option named "Critical", and this request did not ask to create one`}.
+				Hintf("check the spelling against %s, or resend with %s to create it", options, v2model.Resend("create_missing_options", "true"))},
+			{dryRun: true, want: v2model.Issue{Path: "ops[0].set.severity", Message: `property "severity" has no option named "Critical", and this request did not ask to create one`}.
+				Hintf("check the spelling against %s, or resend with %s to preview creating it", options, v2model.Resend("create_missing_options", "true").With("dry_run", "true"))},
+		} {
+			// given
+			fx := newV2Fixture(t)
+			fx.addSelectProperty(t)
+			fx.readerMock.EXPECT().ReadObject(mock.Anything, testSpaceId, "obj1").
+				Return(editRead(t, editBaseDoc), nil).Maybe()
+
+			// when
+			_, err := fx.PatchObject(ctx, testSpaceId, "obj1",
+				patchBody(`{"op":"set_properties","set":{"severity":["Critical"]}}`), "", tc.dryRun, false)
+
+			// then
+			apiErr := v2ErrWithIssue(t, err)
+			require.Len(t, apiErr.Issues, 1, "dryRun=%v", tc.dryRun)
+			assert.Equal(t, tc.want, apiErr.Issues[0], "dryRun=%v", tc.dryRun)
+		}
+	})
+
 	t.Run("an EXISTING option name needs no consent", func(t *testing.T) {
 		// the gate is about minting, not about using: a name the property
 		// already holds resolves on the default path, or the flag would be a
@@ -2449,10 +2507,10 @@ func TestPatchObject(t *testing.T) {
 				assert.Equal(t, v2model.CodeAmbiguousInput, apiErr.Code)
 				assert.Equal(t, `option name "Twin option" is ambiguous for property "duplicate_option_labels"`, apiErr.Message)
 				require.Len(t, apiErr.Issues, 1)
-				// the path names the property the CALLER addresses, not the store's
-				// own id: a bson id here is one the caller never wrote and must map
-				// back by hand before they can find the field that failed
-				assert.Equal(t, "/properties/"+servedKey, apiErr.Issues[0].Path)
+				// the path names the entry the CALLER wrote, by the key they
+				// wrote it under — never the store's own id, nor a properties
+				// member a PATCH does not have
+				assert.Equal(t, "ops[0].set."+servedKey, apiErr.Issues[0].Path)
 				assert.Equal(t, `the name matches 2 options: "Twin option" (blue), "Twin option" (red)`, apiErr.Issues[0].Message)
 				assert.Equal(t, "rename or remove one duplicate option before addressing it by name; v2 has no unambiguous bare-name choice", apiErr.Issues[0].Hint)
 			})
@@ -2502,14 +2560,54 @@ func TestPatchObject(t *testing.T) {
 				assert.Equal(t, v2model.CodeAmbiguousInput, apiErr.Code)
 				assert.Equal(t, `option name "Twin option" is ambiguous for property "duplicate_option_labels"`, apiErr.Message)
 				require.Len(t, apiErr.Issues, 1)
-				// the path names the property the CALLER addresses, not the store's
-				// own id: a bson id here is one the caller never wrote and must map
-				// back by hand before they can find the field that failed
-				assert.Equal(t, "/properties/"+servedKey, apiErr.Issues[0].Path)
+				// the path names the entry the CALLER wrote, by the key they
+				// wrote it under — never the store's own id, nor a properties
+				// member a PATCH does not have
+				assert.Equal(t, "ops[0].remove."+servedKey, apiErr.Issues[0].Path)
 				assert.Equal(t, `the name matches 2 options: "Twin option" (blue), "Twin option" (red)`, apiErr.Issues[0].Message)
 				assert.Equal(t, "rename or remove one duplicate option before addressing it by name; v2 has no unambiguous bare-name choice", apiErr.Issues[0].Hint)
 			})
 		}
+
+		t.Run("by display name", func(t *testing.T) {
+			// given
+			fx := newV2Fixture(t)
+			fx.objectStore.AddObjects(t, testSpaceId, []objectstore.TestObject{
+				{
+					bundle.RelationKeyId:             domain.String("rel-duplicate-options"),
+					bundle.RelationKeyRelationKey:    domain.String(internalKey),
+					bundle.RelationKeyApiObjectKey:   domain.String(servedKey),
+					bundle.RelationKeyName:           domain.String("Duplicate option labels"),
+					bundle.RelationKeyRelationFormat: domain.Int64(int64(model.RelationFormat_tag)),
+					bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relation)),
+				},
+				{
+					bundle.RelationKeyId:             domain.String("opt-blue"),
+					bundle.RelationKeyRelationKey:    domain.String(internalKey),
+					bundle.RelationKeyName:           domain.String("Twin option"),
+					bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relationOption)),
+				},
+				{
+					bundle.RelationKeyId:             domain.String("opt-red"),
+					bundle.RelationKeyRelationKey:    domain.String(internalKey),
+					bundle.RelationKeyName:           domain.String("Twin option"),
+					bundle.RelationKeyResolvedLayout: domain.Int64(int64(model.ObjectType_relationOption)),
+				},
+			})
+			read := editRead(t, editBaseDoc)
+			read.Snapshot.Details.Fields[internalKey] = pbtypes.StringList([]string{"opt-blue"})
+			fx.expectMutate(read)
+
+			// when
+			_, err := fx.PatchObject(CtxWithNameKeys(ctx), testSpaceId, "obj1",
+				patchBody(`{"op":"set_properties","remove":{"Duplicate option labels":["Twin option"]}}`), "", false, false)
+
+			// then
+			apiErr := v2Err(t, err)
+			assert.Equal(t, `option name "Twin option" is ambiguous for property "Duplicate option labels"`, apiErr.Message)
+			require.Len(t, apiErr.Issues, 1)
+			assert.Equal(t, "ops[0].remove.Duplicate option labels", apiErr.Issues[0].Path)
+		})
 	})
 
 	t.Run("set_properties creates missing select options and reports them", func(t *testing.T) {
@@ -2729,6 +2827,31 @@ func TestPatchObject(t *testing.T) {
 		require.Len(t, apiErr.Issues, 1)
 		assert.Equal(t, "ops[0].add.tags", apiErr.Issues[0].Path)
 		assert.Equal(t, `"tags" appears in both set and add — pick one`, apiErr.Issues[0].Message)
+	})
+
+	t.Run("set_properties can neither set nor unset lastModifiedVia", func(t *testing.T) {
+		// it names the app that authored the object's latest change and is
+		// derived from that change alone. Both spellings a caller may hold:
+		// the served slug and the stored key.
+		for _, body := range []string{
+			`{"op":"set_properties","set":{"last_modified_via":"Forged"}}`,
+			`{"op":"set_properties","set":{"lastModifiedVia":"Forged"}}`,
+			// red if only set is guarded: an unset hides the app that made
+			// the latest change
+			`{"op":"set_properties","unset":["last_modified_via"]}`,
+			`{"op":"set_properties","unset":["lastModifiedVia"]}`,
+		} {
+			fx := newV2Fixture(t)
+			fx.expectMutate(editRead(t, editBaseDoc))
+
+			_, err := fx.PatchObject(ctx, testSpaceId, "obj1", patchBody(body), "", false, true)
+
+			// red if the key is missing from the output-only set — the op
+			// would reach the state and plant or remove the detail
+			apiErr := v2Err(t, err)
+			require.NotEmpty(t, apiErr.Issues, body)
+			assert.Contains(t, apiErr.Issues[0].Message, "output-only", body)
+		}
 	})
 
 	t.Run("set_properties add validates keys like set", func(t *testing.T) {
@@ -3148,7 +3271,7 @@ func TestInvalidPayloadErrorAddressesTheCallersField(t *testing.T) {
 			"/blocks/0", "ops[0].set", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			apiErr := v2Err(t, invalidPayloadError(tt.base, tt.scaffold, tt.sent, codecErr(tt.path)))
+			apiErr := v2Err(t, invalidPayloadError(tt.base, tt.scaffold, tt.sent, codecErr(tt.path), nil))
 
 			require.Len(t, apiErr.Issues, 1)
 			assert.Equal(t, tt.wantPath, apiErr.Issues[0].Path)

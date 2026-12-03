@@ -273,14 +273,17 @@ packages:
       EventService:
       CrossSpaceSubscriptionService:
       ClientCommands:
+      WebPublisher:
       ChatSubscriptionService:
       ObjectSearchService:
+      SpaceLoads:
       FileObjectService:
       ObjectReader:
       ObjectCreator:
       ObjectMutator:
       ObjectProvenance:
       Widgets:
+      SyncStatus:
   github.com/anyproto/anytype-heart/core/api/filter:
     interfaces:
       ApiService:

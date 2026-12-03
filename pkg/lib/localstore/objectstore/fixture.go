@@ -21,6 +21,14 @@ type StoreFixture struct {
 	FullText ftsearch.FTSearch
 }
 
+// WrapFullText puts wrap(engine) in front of the full-text engine the store
+// itself queries (FulltextNameHits, the cross-space full-text read), so a
+// test can shape what the index answers; space indexes opened earlier keep
+// the engine they were opened with.
+func (fx *StoreFixture) WrapFullText(wrap func(ftsearch.FTSearch) ftsearch.FTSearch) {
+	fx.fts = wrap(fx.fts)
+}
+
 // func (fx *StoreFixture) TechSpaceId() string {
 // 	return fx.techSpaceIdProvider.TechSpaceId()
 // }
@@ -107,6 +115,12 @@ func NewStoreFixtureWithSpaceIds(t testing.TB, ids []string) *StoreFixture {
 }
 
 func newStoreFixture(t testing.TB, extra ...app.Component) *StoreFixture {
+	return newStoreFixtureInDir(t, t.TempDir(), extra...)
+}
+
+// newStoreFixtureInDir is newStoreFixture over the object store kept under repoPath, so a test can
+// leave databases there and start a store over them.
+func newStoreFixtureInDir(t testing.TB, repoPath string, extra ...app.Component) *StoreFixture {
 	ctx := context.Background()
 
 	fullText := ftsearch.TantivyNew()
@@ -116,7 +130,7 @@ func newStoreFixture(t testing.TB, extra ...app.Component) *StoreFixture {
 	err := fullText.Init(testApp)
 	require.NoError(t, err)
 
-	provider, err := anystoreprovider.NewInPath(t.TempDir())
+	provider, err := anystoreprovider.NewInPath(repoPath)
 	require.NoError(t, err)
 
 	testApp.Register(provider)

@@ -379,8 +379,10 @@ func TestToolsListSizeCeiling(t *testing.T) {
 	// lookups and the retry key on the reaction toggle only; 69,753 once
 	// the edit tools list each op's members, the document bodies type their
 	// containers and search publishes its members. The ceiling leaves about
-	// a tenth of headroom.
-	const ceiling = 76 << 10
+	// a tenth of headroom. Raised from 76 KiB to 77 KiB once the usecase-eval
+	// fixes (create shortcut icon, refusal repairs, search types) reached
+	// about 77,900 bytes.
+	const ceiling = 77 << 10
 	table := deriveReal(t)
 	got, err := table.ListJSON()
 	require.NoError(t, err)
@@ -587,6 +589,6 @@ func TestOpEnvelopesAreLookups(t *testing.T) {
 				channels[c]++
 			}
 		}
-		assert.Equal(t, map[string]int{v2service.OpChannelObject: 15, v2service.OpChannelType: 7}, channels)
+		assert.Equal(t, map[string]int{v2service.OpChannelObject: 16, v2service.OpChannelType: 7}, channels)
 	}
 }

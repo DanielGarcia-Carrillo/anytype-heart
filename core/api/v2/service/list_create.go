@@ -18,6 +18,7 @@ import (
 	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson"
 	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson/filterstring"
+	"github.com/anyproto/anytype-heart/pkg/lib/anyblockjson/storeresolver"
 	"github.com/anyproto/anytype-heart/pkg/lib/bundle"
 	"github.com/anyproto/anytype-heart/pkg/lib/pb/model"
 )
@@ -29,7 +30,7 @@ const dataviewBlockId = "dataview"
 
 // CreateQuery implements POST /v2/spaces/{space_id}/queries.
 func (s *Service) CreateQuery(ctx context.Context, spaceId string, req v2model.CreateQueryRequest, dryRun, createMissingOptions bool) (*v2model.CreateResult, error) {
-	if err := s.ensureSpaceWrite(ctx, spaceId); err != nil {
+	if err := s.ensureSpaceWritable(ctx, spaceId); err != nil {
 		return nil, err
 	}
 	if req.Name == "" {
@@ -67,6 +68,13 @@ func (s *Service) CreateQuery(ctx context.Context, spaceId string, req v2model.C
 		return nil, v2model.AmbiguousInput("provide views or top-level filter/filters/sorts, not both",
 			v2model.Issue{Path: "/views", Message: "views carry their own filters and sorts"}.
 				Hintf("move the top-level filter and sorts into a view, or drop views — %s lists a view's members", v2model.RefGetSchema("query")))
+	}
+
+	// the body is well-formed; from here the references are resolved, which
+	// can read live state (a removed built-in is told from a missing one by
+	// its derived id), on a dry run too
+	if err := s.ensureSpaceLoaded(ctx, spaceId); err != nil {
+		return nil, err
 	}
 
 	// the queried type must exist in the space — its property keys are the
@@ -111,21 +119,31 @@ func (s *Service) CreateQuery(ctx context.Context, spaceId string, req v2model.C
 	// the read-only search path.
 	// kc canonicalizes the request's property spellings (served slugs →
 	// stored keys) — the query DOCUMENT persists these keys, and a served
-	// spelling landing in a dataview filter would bind a RelationKey the
-	// store never matches, silently (review cause 3)
+	// spelling landing in a dataview filter would bind a RelationKey no
+	// relation owns, silently (review cause 3)
 	kc, err := s.newKeyCanon(spaceId)
 	if err != nil {
 		return nil, err
 	}
 	kc.scope = s.typePropertyScope(spaceId, typeId)
+	// the compact string is the member the caller wrote; its parsed leaves
+	// have no array of their own to be addressed in
+	fromCompact := req.Filter != ""
 	if req.Filter != "" {
 		// "type" joins the reference set only so the discovery-served grammar
 		// example (`type IN (…)`) parses to a targeted error below instead of
 		// an unknown-key message that cannot explain itself
-		refKeys := appendMissing(append(kc.withServedSpellings(s.typePropertyKeys(spaceId, typeId)), "name", "type"), v2SystemQueryKeys...)
+		typeKeys := s.typePropertyKeys(spaceId, typeId)
+		acceptKeys := appendMissing(append(kc.withServedSpellings(typeKeys), "name", "type"), kc.withServedSpellings(v2SystemQueryKeys)...)
+		// a refusal is worded over the served spellings: acceptance keeps
+		// every stored key, and a space-minted property's stored key is a
+		// bson id no listing serves (served, not the request's vocabulary —
+		// the compact grammar spells bare keys only). The hidden counters
+		// parse, but are not listed.
+		refKeys := appendMissing(append(kc.servedSpellings(typeKeys), "name", "type"), servedBundledSpellings(v2SystemQueryKeys, errKeys{})...)
 		sort.Strings(refKeys)
-		// the hidden counters parse, but a refusal is worded without them
-		acceptKeys := appendMissing(append([]string(nil), refKeys...), kc.withServedSpellings(v2BundledQueryKeys)...)
+		acceptKeys = appendMissing(acceptKeys, kc.withServedSpellings(v2BundledQueryKeys)...)
+		sort.Strings(acceptKeys)
 		parsed, err := parseSearchFilter(req.Filter, filterstring.Options{
 			KnownKeys:     acceptKeys,
 			ResolveFormat: canonFormatName(s.formatNameResolver(spaceId), kc),
@@ -153,6 +171,9 @@ func (s *Service) CreateQuery(ctx context.Context, spaceId string, req v2model.C
 	// here (round-six R6-7)
 	spelled := req
 	if req.Filters, err = kc.canonicalizeRawChannel(req.Filters, "filters", "/filters"); err != nil {
+		if fromCompact {
+			return nil, rebaseIssuePaths(err, func(string) string { return "/filter" })
+		}
 		return nil, err
 	}
 	if req.Sorts, err = kc.canonicalizeRawChannel(req.Sorts, "sorts", "/sorts"); err != nil {
@@ -180,6 +201,15 @@ func (s *Service) CreateQuery(ctx context.Context, spaceId string, req v2model.C
 	if err != nil {
 		return nil, err
 	}
+	if fromCompact {
+		// the caller wrote one string; /filters/<i>/... is the server's own
+		// parse of it, not a member the request has
+		for i := range referenced {
+			if referenced[i].path == "/filters" || strings.HasPrefix(referenced[i].path, "/filters/") {
+				referenced[i].path = "/filter"
+			}
+		}
+	}
 	if err := s.validateViewKeys(ctx, spaceId, typeId, callerType, referenced); err != nil {
 		return nil, err
 	}
@@ -188,7 +218,10 @@ func (s *Service) CreateQuery(ctx context.Context, spaceId string, req v2model.C
 	if err != nil {
 		return nil, err
 	}
-	result, err := s.createFromDocument(ctx, spaceId, doc, docCreateOptions{dryRun: dryRun, createMissingOptions: createMissingOptions})
+	result, err := s.createFromDocument(ctx, spaceId, doc, docCreateOptions{
+		dryRun: dryRun, createMissingOptions: createMissingOptions,
+		optionSites: queryOptionSites(spelled, fromCompact, kc.canonKey),
+	})
 	if err != nil {
 		return nil, queryDocumentError(err, len(req.Views) > 0)
 	}
@@ -253,6 +286,11 @@ func queryDocumentError(err error, explicitViews bool) error {
 			continue
 		}
 		message := v2Err.Issues[i].Message
+		if allowed, tipped := strings.CutPrefix(v2Err.Issues[i].Hint, "allowed: "); tipped {
+			// an enum verdict's did-you-mean moved its allowed list to the
+			// hint, which the repair below replaces: keep it with the message
+			message += " (allowed: " + allowed + ")"
+		}
 		if explicitViews {
 			v2Err.Issues[i] = v2model.Issue{Path: "/views" + rest, Message: message}.
 				Hintf("a view's members are listed on %s — the fields the insert_view op takes (%s)",
@@ -269,7 +307,7 @@ func queryDocumentError(err error, explicitViews bool) error {
 // CreateCollection implements POST /v2/spaces/{space_id}/collections: the
 // AnyBlock collection_items import path builds the collection store.
 func (s *Service) CreateCollection(ctx context.Context, spaceId string, req v2model.CreateCollectionRequest, dryRun bool) (*v2model.CreateResult, error) {
-	if err := s.ensureSpaceWrite(ctx, spaceId); err != nil {
+	if err := s.ensureSpaceWritable(ctx, spaceId); err != nil {
 		return nil, err
 	}
 	if req.Name == "" {
@@ -288,6 +326,12 @@ func (s *Service) CreateCollection(ctx context.Context, spaceId string, req v2mo
 				Hint:    "create the collection with the first items, then add the rest with the add_items PATCH op"})
 	}
 
+	// the first read of space state: a real write waits for a loading space
+	// here, so it is refused with the retryable 503 and not with a 404 or a
+	// duplicate concluded from a partial index; a dry run does not wait
+	if err := s.ensureSpaceLoadedForWrite(ctx, spaceId, dryRun); err != nil {
+		return nil, err
+	}
 	// referential validation: items must be existing objects in the space
 	var issues []v2model.Issue
 	index := s.store.SpaceIndex(spaceId)
@@ -301,7 +345,7 @@ func (s *Service) CreateCollection(ctx context.Context, spaceId string, req v2mo
 		}
 	}
 	if len(issues) > 0 {
-		return nil, v2model.ValidationFailed("unknown collection items", issues...)
+		return nil, s.dryRunLoadingNote(ctx, spaceId, dryRun, v2model.ValidationFailed("unknown collection items", issues...))
 	}
 
 	fields := map[string]json.RawMessage{}
@@ -322,6 +366,11 @@ func (s *Service) CreateCollection(ctx context.Context, spaceId string, req v2mo
 	}
 	doc, err := encodeEnvelope(fields)
 	if err != nil {
+		return nil, err
+	}
+	// the document create reads live state, on a dry run too: that is the
+	// one wait a dry run of this route takes
+	if err := s.ensureSpaceLoaded(ctx, spaceId); err != nil {
 		return nil, err
 	}
 	// a collection body is {name, items}: object ids, no property values, so
@@ -410,7 +459,7 @@ func collectViewPropertyKeys(req v2model.CreateQueryRequest, canon func(string) 
 		for i, view := range views {
 			prefix := fmt.Sprintf("/views/%d", i)
 			if view.GroupBy != "" {
-				refs = append(refs, viewKeyRef{key: canon(view.GroupBy), spelled: view.GroupBy, path: prefix + "/groupBy"})
+				refs = append(refs, viewKeyRef{key: canon(view.GroupBy), spelled: view.GroupBy, path: prefix + "/group_by"})
 			}
 			for j, sort := range view.Sorts {
 				if sort.Property != "" {
@@ -471,10 +520,17 @@ func (s *Service) validateViewKeys(ctx context.Context, spaceId, typeId, typeKey
 	// inputs arrive canonicalized (CreateQuery's kc rewrite); the candidate
 	// list must speak the SERVED spelling — never advertise what the
 	// channel rejects (review cause 3)
-	entries, entriesErr := s.liveProperties(spaceId)
-	if entriesErr == nil {
+	// a failed read fails the request: listing the raw keys instead would
+	// advertise stored keys, bson ids for space-minted properties
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return fmt.Errorf("load properties of space %s: %w", spaceId, err)
+	}
+	{
 		kc := &keyCanon{s: s, spaceId: spaceId, entries: entries}
-		typeKeys = kc.servedSpellings(typeKeys)
+		// structured input can carry any spelling, so the list speaks the
+		// request's vocabulary (names under ?keys=name)
+		typeKeys = kc.referenceSpellings(typeKeys, v)
 	}
 	// the bundled-removal set, primed lazily and only when an allowed key is
 	// not live-installed (§7.5a-2)
@@ -482,7 +538,7 @@ func (s *Service) validateViewKeys(ctx context.Context, spaceId, typeId, typeKey
 	var issues []v2model.Issue
 	for _, ref := range refs {
 		if allowed[ref.key] {
-			if entriesErr == nil && bundle.HasRelation(domain.RelationKey(ref.key)) && !propertyKeyInstalledIn(entries, ref.key) {
+			if bundle.HasRelation(domain.RelationKey(ref.key)) && !propertyKeyInstalledIn(entries, ref.key) {
 				if removedBundled == nil {
 					var err error
 					if removedBundled, err = s.bundledRemovalSet(spaceId); err != nil {
@@ -577,10 +633,17 @@ func (s *Service) buildQueryDocument(spaceId, typeId string, req v2model.CreateQ
 		}
 	}
 
+	// the queried type's own fields join the properties list, as a set's
+	// dataview lists its type's relations: a view without columns shows
+	// them (viewdefaults.go), and a later insert_view finds them there
+	properties := s.dataviewProperties(spaceId, referenced, s.queryTypeFields(spaceId, typeId)...)
+	if views, err = withDefaultColumns(views, properties); err != nil {
+		return nil, err
+	}
 	dataview := map[string]any{
 		"id":         dataviewBlockId,
 		"type":       "dataview",
-		"properties": s.dataviewProperties(spaceId, referenced),
+		"properties": properties,
 		"views":      views,
 	}
 	if fields["blocks"], err = rawJSON([]any{dataview}); err != nil {
@@ -590,12 +653,19 @@ func (s *Service) buildQueryDocument(spaceId, typeId string, req v2model.CreateQ
 }
 
 // dataviewProperties lists the dataview's available properties ({key,
-// format}, §6.2): name plus every referenced key, formats resolved from the
-// space (falling back to text).
-func (s *Service) dataviewProperties(spaceId string, referenced []viewKeyRef) []map[string]string {
+// format}, §6.2): name, the type's own fields in the type's order, then every
+// other referenced key, formats resolved from the space (falling back to
+// text).
+func (s *Service) dataviewProperties(spaceId string, referenced []viewKeyRef, typeFields ...string) []map[string]string {
 	resolve := storeFormatResolver(s, spaceId)
 	keys := []string{"name"}
 	seen := map[string]bool{"name": true}
+	for _, key := range typeFields {
+		if !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
 	for _, ref := range referenced {
 		if !seen[ref.key] {
 			seen[ref.key] = true
@@ -622,6 +692,77 @@ func (s *Service) dataviewProperties(spaceId string, referenced []viewKeyRef) []
 		out = append(out, map[string]string{"property": key, "format": format})
 	}
 	return out
+}
+
+// queryTypeFields is the queried type's own fields — its featured and
+// recommended lists, in order, as stored keys — that are live properties of
+// the space; nil when the type cannot be read.
+func (s *Service) queryTypeFields(spaceId, typeId string) []string {
+	details, err := s.store.SpaceIndex(spaceId).GetDetails(typeId)
+	if err != nil || details == nil {
+		return nil
+	}
+	entries, err := s.liveProperties(spaceId)
+	if err != nil {
+		return nil
+	}
+	reads := storeresolver.New(s.store.SpaceIndex(spaceId))
+	var out []string
+	seen := map[string]bool{}
+	for _, list := range typeFieldRelationLists {
+		for _, id := range details.GetStringList(list) {
+			def, ok := reads.PropertyById(id)
+			key := string(def.Key)
+			if !ok || key == "" || seen[key] || !propertyKeyInstalledIn(entries, key) {
+				continue
+			}
+			seen[key] = true
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+// withDefaultColumns gives every view of a create_query that names no
+// columns the default column list (viewdefaults.go): one column per
+// dataview property, the name and the query's own fields shown, the app's
+// bookkeeping columns hidden. A view with columns keeps them as sent.
+func withDefaultColumns(views json.RawMessage, properties []map[string]string) (json.RawMessage, error) {
+	var decoded []map[string]json.RawMessage
+	if err := json.Unmarshal(views, &decoded); err != nil {
+		return views, nil // the codec reports the shape
+	}
+	changed := false
+	for _, view := range decoded {
+		if view == nil {
+			continue
+		}
+		if raw, named := view["columns"]; named && !isJSONNull(raw) {
+			continue
+		}
+		columns := make([]map[string]any, 0, len(properties))
+		for _, p := range properties {
+			column := map[string]any{"property": p["property"]}
+			if !defaultColumnShown(p["property"], nil, false) {
+				column["hidden"] = true
+			}
+			columns = append(columns, column)
+		}
+		raw, err := json.Marshal(columns)
+		if err != nil {
+			return nil, fmt.Errorf("encode default columns: %w", err)
+		}
+		view["columns"] = raw
+		changed = true
+	}
+	if !changed {
+		return views, nil
+	}
+	out, err := json.Marshal(decoded)
+	if err != nil {
+		return nil, fmt.Errorf("encode views: %w", err)
+	}
+	return out, nil
 }
 
 // storeFormatResolver builds a bundle-aware format resolver over the space.
@@ -683,4 +824,21 @@ func convertRawViewDateFilters(raw json.RawMessage, formatName func(string) (str
 		return nil, fmt.Errorf("encode views: %w", err)
 	}
 	return out, nil
+}
+
+// queryOptionSites indexes the option names a query create's filters, sorts
+// and views carry, at the member the caller wrote each in. The query
+// DOCUMENT is composed by the server, so an option refusal raised while
+// importing it would otherwise point into a document the caller never saw
+// (/properties/<key>), under the served spelling.
+func queryOptionSites(spelled v2model.CreateQueryRequest, compact bool, canon func(string) string) func(domain.RelationKey, string) *optionErrorSite {
+	idx := newOptionSiteIndex(canon)
+	if compact {
+		idx.filters(spelled.Filters, "/filter", true)
+	} else {
+		idx.filters(spelled.Filters, "/filters", false)
+	}
+	idx.sorts(spelled.Sorts, "/sorts")
+	idx.views(spelled.Views, "/views")
+	return idx.lookup
 }

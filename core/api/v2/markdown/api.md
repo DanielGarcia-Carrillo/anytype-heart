@@ -57,6 +57,7 @@ live in the `name` and `description` properties.
 | Task | Request |
 | --- | --- |
 | Find available spaces | `GET /v2/spaces` |
+| Watch for new and removed spaces | `GET /v2/spaces/stream` |
 | Search within a space | `POST /v2/spaces/{space_id}/search` |
 | Search across spaces | `POST /v2/search` |
 | Read a document | `GET /v2/spaces/{space_id}/objects/{object_id}` |
@@ -105,6 +106,9 @@ document retains its minted spelling in the receipt.
 
 ### Space references
 
+Reading one space returns its `id`, `name`, optional `description` and
+`icon_image`, your `role` and the active `member_count` from the members list.
+
 A space is normally served with a short reference: the last six characters
 of the first half of its full `<cid>.<replicationKey>` id. Space-scoped routes
 accept either spelling. Resolution tries an exact id first, then a unique
@@ -115,7 +119,22 @@ suffixes collide are served with full ids.
 
 A short reference is only unique among the spaces currently visible to the
 key. Joining another space can make it ambiguous. Use `?ids=full` whenever a
-space reference will be stored outside the API.
+space reference will be stored outside the API. The spaces stream serves full
+ids only, for the same reason.
+
+Object, collection, query and template creates return `link`, the
+`anytype://` deep link that opens the new object in the Anytype app, and so
+does every object read. A dry run creates nothing and returns no `link`. It
+always carries full ids, so it is the form to store or give to a person.
+
+In new content, that is an object create or inserted blocks, a link of
+exactly the form `anytype://object?objectId=<id>&spaceId=<this space>`, with
+no other parameter such as `cid`, `key` or `messageId`, is stored as an
+object link, which counts toward the object's links and the target's
+backlinks. This includes a document copied from a read: its same-space links
+become object links, so the copy can link objects its source did not, and
+those objects gain backlinks. Edits of existing blocks keep links as they
+are.
 
 ## Read and search efficiently
 
@@ -134,6 +153,14 @@ you request. They do not embed a type object. Request the fields you need
 instead of reading every object separately. A search row also carries
 `discussion`, the chat id of the object's comment thread, when it has one.
 
+A search with a `query` and neither `type` nor filters also returns the types
+whose name or plural name matches, first, as rows with `kind: "type"`, the
+type `key` and its `plural_name` (empty when the type has none). Search the
+space with that key as `type` to list the type's objects, or create an object
+with it. These rows count toward `total`, `offset` and `limit` like any other
+row. Matching is full-text search over type names, not a listing: list a
+space's types to see them all.
+
 Lists use `offset` and `limit`, with 25 rows by default. Responses include
 `total` and `has_more`, plus a narrowing hint when truncated. Chat messages
 use an order-id cursor instead.
@@ -143,6 +170,34 @@ Search accepts full text in the JSON body's `query` field, for example
 spaces. Its `total` is a lower bound when results are clipped; use `has_more`
 to continue paging. Warnings indicate when stores are still loading or
 unavailable, so retry later for a complete view.
+
+## Page width
+
+Set a type's default width beside its layout in `type_settings`. For example,
+this type uses the basic layout and gives its pages a width of 175%.
+
+```json
+{"type_settings": {"layout": "basic", "layout_width_percent": 175}}
+```
+
+On an existing type, send `{"type_settings":{"layout_width_percent":175}}`
+to `PATCH /v2/spaces/{space_id}/types/{type}`. Send `null` in the same field
+to clear the default. A type with no width setting uses 100%.
+
+On a page or template, set `"layout_width_percent": 175` at the top level.
+Object creation accepts it in the document and shortcut forms. Omission uses
+the applied template's override, if present, then the type default. Set
+`100` explicitly to keep a page at standard width on a wider type.
+To change an existing page, send
+`{"ops":[{"op":"set_layout_width","layout_width_percent":175}]}` to its PATCH
+endpoint. Use `null` in the op to restore inheritance.
+
+The native Model Context Protocol tools take `layout_width_percent` on
+`create_type`, `create`, and `set_properties`. Both defaults and overrides
+use 100–200 inclusive, including decimals. Values outside the range clamp
+to the nearest endpoint with a warning. A value strictly between 0 and 1
+also produces a percentage hint. For example, write `175` to express the
+width that older AnyBlock documents stored as `0.75`.
 
 ## Edit with a batch of operations
 
@@ -224,6 +279,21 @@ Some refusals occur before v2 handlers run:
 
 A read does not fail because it encounters content its representation
 cannot express. Such content is reported in `warnings` beside the result.
+
+A space can still be loading on this device, for example right after a first
+sign-in. A write into it, or a read of one object, chat, query, collection,
+widget list, or file, waits up to ten seconds for the load and then returns
+`503` with code `space_loading` and a `Retry-After` header. Nothing was read
+or written. Send the same request again after that delay. A template list
+narrowed to a built-in type the space has not used yet can wait the same way.
+
+A request refused for its own content, such as a missing field, is refused at
+once and never waits. A dry run of a type delete or of a property create,
+update or delete does not wait either: it answers from what is indexed so
+far. While the space is loading, that answer carries a warning that results
+can be incomplete, including when it is a refusal such as a `404`. Treat such
+a refusal as provisional. The real write waits for the load first, so it
+returns `503` in that case.
 
 ## Write chat messages
 
@@ -364,6 +434,63 @@ nor has a discussion has neither. For example,
 `{"filter":"unread_mention_count > 0","fields":["name","discussion"]}` watches
 every chat that mentions you and every object whose discussion does, and a hit
 leaves the set once you mark those mentions read.
+
+## Watch your spaces
+
+`GET /v2/spaces/stream` holds the spaces list open over Server-Sent Events,
+so a client learns about a new space without polling. It serves the same rows
+as `GET /v2/spaces`, always with full ids: `ids=compact` returns `400`.
+
+It opens with one `space_added` event per space, in id order, then
+`snapshot_complete`, also for an empty set. Live events follow:
+
+- `space_added` with the space row when a space becomes visible: created,
+  joined, loaded after a failed load, or newly granted to the key
+- `space_updated` with the whole row when its name, description, or icon
+  changes
+- `space_removed` with `space_id` and a `reason` when a space leaves the set
+- `not_granted_updated` when `has_not_granted_spaces` changes
+- `stream_closed` with a `reason`, as the last event before the server ends
+  the stream
+
+`snapshot_complete` and `not_granted_updated` carry `has_not_granted_spaces`,
+with the meaning it has on the list.
+
+A `space_removed` reason is one of:
+
+- `access_removed`: the key's grant no longer covers the space
+- `gone`: the account no longer holds the space. It was deleted or left
+- `unavailable`: the account still holds the space, but it did not load on
+  this device or the account is still joining it. It can return as
+  `space_added`. If it is deleted or the key loses it first, a second
+  `space_removed` carries that final reason
+
+Editing the key's grant changes the stream in place: spaces leave with
+`access_removed` and arrive with `space_added`, with no reconnect. Revoking
+the key ends the stream with `stream_closed` and reason `key_revoked`. An
+expiring key ends it with `key_expired`. After either, a new request with the
+same key returns `401`, so do not reconnect. A stream that ends with no
+`stream_closed` can be reopened.
+
+Events carry no id and nothing replays. After a reconnect the stream opens
+with a fresh snapshot, and a space you hold that is absent from it has left
+the set.
+
+## Check sync and storage
+
+`GET /v2/spaces/{space_id}/sync` returns how the space's objects sync, as the
+app shows it, and what is out of sync: pending objects, files still
+uploading, and files not backed up because they did not fit in the storage
+limit. `connecting` means this device has not reached the backup node yet.
+It returns counts; add `?objects=true` for the list of what is out of sync.
+
+`storage` is the quota the space's files count against: the owner's, or in a
+one-to-one space your own. Its numbers are estimates. `notes` say what is wrong
+and who can fix it.
+
+A file upload reports the same `storage` with the new file counted. Its
+`over_limit` says whether that file will fit, and `note` says what fixes it
+when it will not. A multipart dry run gives the verdict before uploading.
 
 ## Download files and icons
 

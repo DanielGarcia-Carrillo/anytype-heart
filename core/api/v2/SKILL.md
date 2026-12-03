@@ -5,10 +5,9 @@ description: Call Anytype's local HTTP API v2 directly — search, read, create 
 
 # Anytype API v2 — HTTP guide for agents
 
-Local REST API at `http://127.0.0.1:31009` (the Anytype app must be
-running). Every call sends `Authorization: Bearer <key>`; keys are created
-in the app (Settings → API keys) — **the API mints none**. Bodies are
-compact JSON, and every name this API owns is `snake_case` — params,
+Anytype Desktop serves the local REST API at `http://127.0.0.1:31009` by
+default. In **Settings → Local API**, you can enable the API and check its port.
+Bodies are compact JSON, and every name this API owns is `snake_case` — params,
 fields and op names alike. (Inside an object's `blocks` and `properties`
 you are reading the AnyBlock format's content; property and type keys
 there are served as slugs by default, as display names under
@@ -16,11 +15,37 @@ there are served as slugs by default, as display names under
 `?offset=&limit=` (default 25, max 1000) and returns
 `{data, total, offset, limit, has_more}`.
 
-**First call: `GET /v2/auth/whoami`.** A key may be scoped to particular
-spaces and to read-only. `grant.scoped: false` means the whole account;
-otherwise `grant.spaces` lists what you may touch and `grant.permission`
-whether you may write. Ask this instead of discovering limits through 403s
-(`space_not_granted` / `write_not_granted` — the message names the grant).
+## Pair and make a first read
+
+If the user has already configured an API key, use it. Otherwise, with the
+user signed in to Anytype Desktop, make the two pairing requests without a
+bearer token. Send `Content-Type: application/json` on both.
+
+1. `POST /v2/auth/challenges` with `{"app_name":"<your integration name>"}`.
+   Replace the placeholder with a distinct name for your integration and reuse
+   the exact name when pairing again. Anytype uses it to identify the integration
+   that created an object. Keep the returned `challenge_id` for this pairing.
+2. Ask the user to review the app, choose spaces and permissions in Desktop,
+   and approve. Have the user enter the displayed four-digit code in the
+   integration's local setup prompt and keep the code and key out of chat and logs.
+3. `POST /v2/auth/api_keys` with `{"challenge_id":"<id>","code":"<four digits>"}`.
+   Keep the code as a string to preserve leading zeros. The response contains
+   `api_key` and the approved `grant`.
+
+Use `Authorization: Bearer <key>` on `GET /v2/auth/whoami` to check the key.
+A scoped key reports its permission and whether it covers all spaces. For
+selected spaces, `grant.spaces` lists them. A legacy key with `grant.scoped:
+false` gives account-wide access. Confirm the integration works by calling
+`GET /v2/spaces` through the intended client with that same key.
+
+Pairing errors include a `code` and recovery `message`. For
+`challenge_not_approved`, wait for the user and keep the same challenge ID.
+For `incorrect_answer`, ask the user to check the displayed code. For
+`invalid_challenge_id`, start a fresh challenge only if the user still wants
+to pair. Stop automatic retries on `pairing_rate_limited`. For
+`account_not_running`, ask the user to open Desktop and sign in. Older
+versions may return a generic 500 for these conditions. Check Desktop for the
+prompt with the user, or use a key the user created in **Settings → Local API**.
 
 ## The data model in six ideas
 
@@ -62,7 +87,10 @@ whether you may write. Ask this instead of discovering limits through 403s
 |---|---|
 | find objects | `POST …/{space_id}/search` (or `POST /v2/search` across spaces — rows then carry `space_id`). Search with filters; don't enumerate `GET …/objects` |
 | watch a search live (new objects, unread mentions) | `POST …/{space_id}/search/stream` — SSE, same body without `query`; see Query |
+| notice a new, renamed or removed space without polling | `GET /v2/spaces/stream` — SSE, the spaces list held open; see Spaces stream |
 | read one object | `GET …/objects/{id}` — start with `?outline=true` |
+| set a type’s default page width | Set `type_settings.layout_width_percent` to 100–200 on create or on `PATCH /v2/spaces/{space_id}/types/{type}`. On PATCH, `null` restores the standard default. |
+| change page or template width | PATCH op `set_layout_width` with `layout_width_percent` from 100 to 200, or `null` to inherit. On create, set the percentage on the document or shortcut. |
 | change property values | PATCH op `set_properties` — `add`/`remove` for list values, `set` for scalars |
 | complete a task object | `set_properties` (`"set":{"done":true}` or the status option) — a property, not a block edit |
 | change a word/phrase | op `replace_text` `{find, replace}` — `id` optional; never retype the block |
@@ -78,7 +106,8 @@ whether you may write. Ask this instead of discovering limits through 403s
 | curate a collection | PATCH ops `add_items` / `remove_items` on the collection object |
 | read a query / collection | `GET …/queries/{id}/objects` · `…/collections/{id}/objects` (`?view=`, `?fields=`) |
 | new type / property | `POST …/types` · `POST …/properties`; select options ride the property, or `?create_missing_options=true` mints them from values |
-| upload a file | `POST …/files` (multipart or `{"url":…}`) → the id file blocks and chat attachments need |
+| upload a file | `POST …/files` (multipart or `{"url":…}`) → the id file blocks and chat attachments need. `over_limit: true` + `note`: the file will not fit in the storage left and stays on this device, not backed up. A multipart `?dry_run=true` tells before uploading |
+| is sync working? why is a file not backed up? | `GET …/sync` — `status` is how objects sync (the app's; `connecting`: the node not reached yet), `not_backed_up_file_count` the files refused for the storage limit, `?objects=true` lists what is out of sync by name, `storage` the quota (the owner's; in a one-to-one space your own). Relay `notes`: they say what is wrong and who can fix it |
 | download a file or icon | `GET …/files/{file_id}/content`; use a file id or a space/member's `icon_image`. Optional `?width=` selects an image size. Supports ranges, conditional reads, and `HEAD`. |
 | chat | `GET/POST …/chats/{id}/messages`, `POST …/read` — see Chats |
 | put an object in the sidebar | `POST …/widgets` `{target, scope}` — `scope:"personal"` is this account's own sidebar (any writer); `scope:"space"` is the shared one (owner/admin; not offered in one-to-one spaces). `GET …/widgets` lists both; `PATCH`/`DELETE …/widgets/{id-or-target}` change or remove one. Not `is_favorite` |
@@ -185,7 +214,7 @@ whether you may write. Ask this instead of discovering limits through 403s
   nested row/column/cell slots included), `created_views` (same, for minted
   view ids), `created` (options minted under `?create_missing_options=true`),
   `diff_stats {blocks_added, blocks_removed, blocks_changed, blocks_moved,
-  properties_changed}`, `warnings` (advisory, e.g. an unguarded date filter).
+  properties_changed}`, `warnings` (advisory, e.g. a date preset the condition ignores).
 - **There is no whole-document replace** — never read a document,
   regenerate it and write it back. Replace a section with
   `replace_subtree`; start over by batching `delete_block`s with the new
@@ -218,10 +247,11 @@ read: no `Idempotency-Key`, `dry_run` ignored.
 - `type` is also a filter pseudo-key for multi-type: `type IN ("task",
   "bug")`. **File rows appear only when a file type is named** in the type
   channel (`type = "image"`, `type IN (… "file")`) — `size > 5` alone
-  matches nothing; compose `type = "image" AND size > 5`. `mimeType` and
+  returns no file rows (files are left out unless a file type is named); compose `type = "image" AND size > 5`. `mimeType` and
   `size` work in fields/filters/sorts.
-- An unguarded `due_date < …` also matches objects with **no** date — the
-  response warns; add `AND due_date IS NOT EMPTY` unless intended.
+- `due_date < …` (and `<=`, `>`, `>=`) against a date or a preset never
+  matches objects with **no** date, so they are left out. To include them,
+  add `OR due_date IS EMPTY`.
 - Full-text `total` is a lower bound while `has_more` is true — walk
   pages, don't plan on the number.
 - Sorts: any property key, `{"property", "direction": "asc|desc"}`;
@@ -339,7 +369,25 @@ read: no `Idempotency-Key`, `dry_run` ignored.
     A 500 naming a chat means that chat's state failed to load; the space's
     stream stays refused until the app restarts.
 
-## Conventions on every call
+- **Spaces stream** — `GET /v2/spaces/stream` (SSE) is `GET /v2/spaces` held
+  open; not the per-space chat stream above.
+  - Opens with `space_added` per space (the list row, **full ids always**;
+    `ids=compact` is a 400), then `snapshot_complete` carrying
+    `has_not_granted_spaces`.
+  - Live: `space_added`, `space_updated` (whole row), `space_removed`
+    `{space_id, reason}`, `not_granted_updated`. Reasons: `access_removed`
+    (the key's grant was edited), `gone` (deleted or left), `unavailable`
+    (did not load here, or still joining — may come back as `space_added`, or
+    get a second `space_removed` with its final reason).
+  - A grant edit changes the stream in place, no reconnect. `stream_closed`
+    `{reason: key_revoked | key_expired}` is the last event before the server
+    ends it: the key now answers 401, do not reconnect. An end with no
+    `stream_closed` (server restart) can be reopened.
+  - No ids, no replay: a reconnect is a fresh snapshot; a space you hold that
+    is absent from it has left.
+  - At most 16 spaces streams per process (429 `too_many_streams`, close one).
+
+## Authenticated API conventions
 
 - **Errors** are `{status, code, message, issues:[{path, message,
   hint}]}` — built to be repaired in ONE retry: fix the named path per the
@@ -396,7 +444,7 @@ read: no `Idempotency-Key`, `dry_run` ignored.
   replacement become real formatting — escape with `\`.
 - Deleting a parent block without `recursive: true`, or moving a block
   into its own subtree — rejected with the reason; read the error.
-- Filtering on file metadata without naming a file type — zero rows.
+- Filtering on file metadata without naming a file type — file rows are left out.
 
 ## Not in v2 (yet)
 

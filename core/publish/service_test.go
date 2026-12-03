@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"math/rand"
@@ -19,6 +20,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree/mock_objecttree"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/anytype-publish-server/publishclient/publishapi"
+	"github.com/gogo/protobuf/jsonpb"
 	"github.com/gogo/protobuf/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -79,6 +81,7 @@ type mockPublishClient struct {
 	expectedInvite  string
 	expectedObject  string
 	expectedPbFiles map[string]struct{}
+	published       *PublishingUberSnapshot
 	expectedResult  []*publishapi.Publish
 }
 
@@ -133,7 +136,8 @@ func (m *mockPublishClient) checkIndexFile(path string, info os.FileInfo) {
 	assert.NoError(m.t, err)
 	uberSnapshot := &PublishingUberSnapshot{}
 	err = json.Unmarshal(fileContent, uberSnapshot)
-	assert.NoError(m.t, err)
+	require.NoError(m.t, err)
+	m.published = uberSnapshot
 	assert.Equal(m.t, m.expectedInvite, uberSnapshot.Meta.InviteLink)
 	assert.Equal(m.t, m.expectedSpace, uberSnapshot.Meta.SpaceId)
 	assert.Equal(m.t, m.expectedObject, uberSnapshot.Meta.RootPageId)
@@ -195,10 +199,20 @@ func TestPublish(t *testing.T) {
 		// then
 		assert.NoError(t, err)
 		assert.Equal(t, expected, publish.Url)
-		assert.Equal(t, "{\"heads\":[\"heads\"],\"joinSpace\":false}", publishClient.expectedRequest.Version)
+		assert.False(t, publish.InviteIncluded)
+		assert.Equal(t, "{\"heads\":[\"heads\"],\"joinSpace\":false,\"inviteIncluded\":false}", publishClient.expectedRequest.Version)
 		assert.Equal(t, objectId, publishClient.expectedRequest.ObjectId)
 		assert.Equal(t, spaceId, publishClient.expectedRequest.SpaceId)
 		assert.Equal(t, expectedUri, publishClient.expectedRequest.Uri)
+
+		page, typ := &pb.SnapshotWithType{}, &pb.SnapshotWithType{}
+		require.NoError(t, jsonpb.UnmarshalString(publishClient.published.PbFiles["objects/"+objectId+".pb"], page))
+		require.NoError(t, jsonpb.UnmarshalString(publishClient.published.PbFiles["types/"+objectTypeId+".pb"], typ))
+		require.NotEmpty(t, page.Snapshot.Data.Blocks)
+		fields := page.Snapshot.Data.Blocks[0].GetFields().GetFields()
+		require.Contains(t, fields, "width")
+		assert.Equal(t, 0.0, fields["width"].GetNumberValue())
+		assert.Equal(t, 0.75, pbtypes.GetFloat64(typ.Snapshot.Data.Details, bundle.RelationKeyLayoutWidth.String()))
 	})
 	t.Run("success with space sharing", func(t *testing.T) {
 		// given
@@ -253,7 +267,8 @@ func TestPublish(t *testing.T) {
 		// then
 		assert.NoError(t, err)
 		assert.Equal(t, expected, publish.Url)
-		assert.Equal(t, "{\"heads\":[\"heads\"],\"joinSpace\":true}", publishClient.expectedRequest.Version)
+		assert.True(t, publish.InviteIncluded)
+		assert.Equal(t, "{\"heads\":[\"heads\"],\"joinSpace\":true,\"inviteIncluded\":true}", publishClient.expectedRequest.Version)
 		assert.Equal(t, objectId, publishClient.expectedRequest.ObjectId)
 		assert.Equal(t, spaceId, publishClient.expectedRequest.SpaceId)
 		assert.Equal(t, expectedUri, publishClient.expectedRequest.Uri)
@@ -304,7 +319,8 @@ func TestPublish(t *testing.T) {
 		// then
 		assert.NoError(t, err)
 		assert.Equal(t, expected, publish.Url)
-		assert.Equal(t, "{\"heads\":[\"heads\"],\"joinSpace\":true}", publishClient.expectedRequest.Version)
+		assert.False(t, publish.InviteIncluded)
+		assert.Equal(t, "{\"heads\":[\"heads\"],\"joinSpace\":true,\"inviteIncluded\":false}", publishClient.expectedRequest.Version)
 		assert.Equal(t, objectId, publishClient.expectedRequest.ObjectId)
 		assert.Equal(t, spaceId, publishClient.expectedRequest.SpaceId)
 		assert.Equal(t, expectedUri, publishClient.expectedRequest.Uri)
@@ -365,7 +381,8 @@ func TestPublish(t *testing.T) {
 		// then
 		assert.NoError(t, err)
 		assert.Equal(t, expectedUrl, publish.Url)
-		assert.Equal(t, "{\"heads\":[\"heads\"],\"joinSpace\":true}", publishClient.expectedRequest.Version)
+		assert.True(t, publish.InviteIncluded)
+		assert.Equal(t, "{\"heads\":[\"heads\"],\"joinSpace\":true,\"inviteIncluded\":true}", publishClient.expectedRequest.Version)
 		assert.Equal(t, objectId, publishClient.expectedRequest.ObjectId)
 		assert.Equal(t, spaceId, publishClient.expectedRequest.SpaceId)
 		assert.Equal(t, expectedUri, publishClient.expectedRequest.Uri)
@@ -414,7 +431,7 @@ func TestPublish(t *testing.T) {
 		// then
 		assert.Error(t, err)
 		assert.Equal(t, "", publish.Url)
-		assert.Equal(t, "{\"heads\":[\"heads\"],\"joinSpace\":true}", publishClient.expectedRequest.Version)
+		assert.Equal(t, "{\"heads\":[\"heads\"],\"joinSpace\":true,\"inviteIncluded\":false}", publishClient.expectedRequest.Version)
 		assert.Equal(t, objectId, publishClient.expectedRequest.ObjectId)
 		assert.Equal(t, spaceId, publishClient.expectedRequest.SpaceId)
 		assert.Equal(t, expectedUri, publishClient.expectedRequest.Uri)
@@ -809,11 +826,16 @@ func prepareExporter(t *testing.T, objectTypeId string, spaceService *mock_space
 		Format: model.RelationFormat_longtext,
 	})
 	smartBlockTest.Doc = doc
+	smartBlockTest.AddBlock(simple.New(&model.Block{
+		Id: objectId, Content: &model.BlockContentOfSmartblock{Smartblock: &model.BlockContentSmartblock{}},
+		Fields: &types.Struct{Fields: map[string]*types.Value{"width": pbtypes.Float64(0)}},
+	}))
 
 	objectType := smarttest.New(objectTypeId)
 	objectTypeDoc := objectType.NewState().SetDetails(domain.NewDetailsFromMap(map[domain.RelationKey]domain.Value{
-		bundle.RelationKeyId:   domain.String(objectTypeId),
-		bundle.RelationKeyType: domain.String(objectTypeId),
+		bundle.RelationKeyId:          domain.String(objectTypeId),
+		bundle.RelationKeyType:        domain.String(objectTypeId),
+		bundle.RelationKeyLayoutWidth: domain.Float64(0.75),
 	}))
 	objectTypeDoc.AddRelationLinks(&model.RelationLink{
 		Key:    bundle.RelationKeyId.String(),
@@ -1116,4 +1138,46 @@ func TestService_applyInviteLink(t *testing.T) {
 		require.NoError(t, newService(t, info).applyInviteLink(context.Background(), "spaceId", snapshot, true))
 		require.Empty(t, snapshot.Meta.InviteLink)
 	})
+}
+
+func TestHostedUploadLimit(t *testing.T) {
+	for _, tc := range []struct {
+		message string
+		limit   bool
+	}{
+		{`failed to upload tar archive: {"error":"upload limit exceeded"}`, true},
+		{`failed to upload tar archive: {"error":"storage unavailable"}`, false},
+		{`failed to upload tar archive: bad gateway`, false},
+		{`connection closed`, false},
+	} {
+		assert.Equal(t, tc.limit, isUploadLimitError(errors.New(tc.message)), tc.message)
+	}
+}
+
+func TestActivePublications(t *testing.T) {
+	const active = publishapi.PublishStatus_PublishStatusPublished
+	client := &mockPublishClient{expectedResult: []*publishapi.Publish{
+		{SpaceId: spaceId, ObjectId: "current", Uri: "notes", Status: active, Version: `{"joinSpace":true,"inviteIncluded":true}`, Size: 15},
+		{SpaceId: spaceId, ObjectId: "no-link", Status: active, Version: `{"joinSpace":true,"inviteIncluded":false}`},
+		{SpaceId: spaceId, ObjectId: "legacy", Status: active, Version: `{"joinSpace":true}`},
+		{SpaceId: spaceId, ObjectId: "legacy-no-invite", Status: active, Version: `{"joinSpace":false}`},
+		{SpaceId: spaceId, ObjectId: "missing-version", Status: active},
+		{SpaceId: spaceId, ObjectId: "pending"}, {SpaceId: "other", Status: active}, nil,
+	}}
+	identity := mock_identity.NewMockService(t)
+	identity.EXPECT().GetMyProfileDetails(mock.Anything).Return(id, nil, domain.NewDetailsFromMap(map[domain.RelationKey]domain.Value{
+		bundle.RelationKeyGlobalName: domain.String("reader.any"),
+	}))
+	svc := &service{publishClientService: client, identityService: identity, limitsConfig: testLimitsConfig}
+
+	pages, err := svc.ListPublications(t.Context(), spaceId)
+	require.NoError(t, err)
+	require.Len(t, pages, 5)
+	assert.Equal(t, "https://reader.any.org/notes", pages[0].URL)
+	assert.EqualValues(t, 15, pages[0].SizeBytes)
+	assert.Equal(t, new(true), pages[0].InviteIncluded)
+	assert.Equal(t, new(false), pages[1].InviteIncluded)
+	assert.Nil(t, pages[2].InviteIncluded)
+	assert.Equal(t, new(false), pages[3].InviteIncluded)
+	assert.Nil(t, pages[4].InviteIncluded)
 }

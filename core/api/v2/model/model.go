@@ -24,6 +24,8 @@ const (
 	CodeNotImplemented      = "not_implemented"
 	CodeInternalError       = "internal_error"
 	CodeRequestTooLarge     = "request_too_large"
+	CodePublicationTooLarge = "publication_too_large"
+	CodePublishURLTaken     = "publish_url_taken"
 	// CodeTooManyStreams is the 429 for a CONCURRENCY cap: too many
 	// long-lived connections held at once. Deliberately not the shared
 	// limiter's "rate_limit_exceeded" — that one means "back off and retry
@@ -50,7 +52,15 @@ const (
 	// deleted for good. Not a 404: a 404 says the id is wrong and invites a
 	// lookup, which for a deleted object can only find a different one.
 	CodeObjectDeleted = "object_deleted"
+	// CodeSpaceLoading is the 503 for a request that needs a space this
+	// device is still loading: the wait was bounded and the bound passed.
+	// Temporary — the response carries Retry-After, and the same request
+	// succeeds once the load ends.
+	CodeSpaceLoading = "space_loading"
 )
+
+// SpaceLoadingRetryAfterSeconds is the Retry-After of a space_loading 503.
+const SpaceLoadingRetryAfterSeconds = 5
 
 // Issue is one path-addressed problem (C6): path into the request
 // document or the query-parameter name, a message naming allowed values,
@@ -80,6 +90,9 @@ type Error struct {
 	Code    string  `json:"code"`
 	Message string  `json:"message"`
 	Issues  []Issue `json:"issues"`
+	// RetryAfterSeconds, when above zero, is sent as the Retry-After header
+	// where the error becomes bytes. It is not part of the body.
+	RetryAfterSeconds int `json:"-"`
 }
 
 func (e *Error) Error() string {
@@ -136,6 +149,16 @@ func SpaceNotGranted(message string) *Error {
 	return NewError(http.StatusForbidden, CodeSpaceNotGranted, message)
 }
 
+// SpaceLoading is the 503 for a write or a live-object read into a space
+// that did not finish loading on this device within the bounded wait.
+func SpaceLoading(spaceId string) *Error {
+	e := NewError(http.StatusServiceUnavailable, CodeSpaceLoading,
+		fmt.Sprintf("space %q is still loading on this device", spaceId),
+		Issue{Path: "space_id", Message: "the space is not loaded yet; nothing was read or written", Hint: "retry the same request after the Retry-After delay"})
+	e.RetryAfterSeconds = SpaceLoadingRetryAfterSeconds
+	return e
+}
+
 // WriteNotGranted is the 403 for a write-classified route reached with a
 // read-only grant.
 func WriteNotGranted(message string) *Error {
@@ -162,10 +185,16 @@ func NotCreatedByThisKey(message string, issues ...Issue) *Error {
 // repair, restoring the object, went unnamed. restorable says whether the
 // restore op takes this object; types and properties are restored in the
 // app, and naming an op that refuses them sent callers in a loop.
-func ObjectArchived(spaceId, objectId string, restorable bool) *Error {
+func ObjectArchived(spaceId, objectId string, restorable, dryRun bool) *Error {
 	issue := Issue{Path: "object_id", Message: "the object is archived"}
 	if restorable {
-		issue = issue.Hintf("restore it with %s, then resend this request", RefRestoreObject(spaceId, objectId))
+		// a preview's restore carries dry_run itself, so following it from a
+		// dry run restores nothing
+		restore := RefRestoreObject(spaceId, objectId)
+		if dryRun {
+			restore = restore.With("dry_run", "true")
+		}
+		issue = issue.Hintf("restore it with %s, then resend this request", restore)
 	} else {
 		issue = issue.WithHint(Plain("restore it from the Bin in the Anytype app, then resend this request"))
 	}
@@ -204,8 +233,8 @@ func VersionUnsupported(documentVersion, supportedVersion string) *Error {
 
 // ListResponse is the C10 paginated list envelope: default limit 25,
 // has_more, and a steering message when the result is truncated. Warnings
-// carry warning-grade C6 issues (C11 — e.g. the unguarded-date-comparison
-// hazard on search, or spaces a global search skipped).
+// carry warning-grade C6 issues (C11 — e.g. an ignored date preset
+// on search, or spaces a global search skipped).
 type ListResponse[T any] struct {
 	Data     []T     `json:"data"`
 	Total    int     `json:"total"`
@@ -240,13 +269,58 @@ func NewListResponse[T any](data []T, total, offset, limit int, hasMore bool, na
 // the addressing info a follow-up space-scoped read needs. Discussion is set
 // only on search rows (space, global and the search stream), for an object
 // that has one, the way the object read serves it.
+//
+// A search with a text query and neither a type nor filters also serves the
+// types whose name or plural name matches, ahead of its objects. Such a TYPE
+// ROW is marked with Kind "type" and carries the type's Key and PluralName
+// instead of Type, properties and discussion. An object row has no Kind, so
+// every row the surfaces served before keeps its shape. MarshalJSON writes
+// the two shapes.
 type ObjectRow struct {
+	Id         string         `json:"id"`
+	Name       string         `json:"name"`
+	Kind       string         `json:"kind,omitempty" enums:"type"` // Search rows only: type on a row that is a type the query matched by name or plural name, not an object. Absent on an object row.
+	Type       string         `json:"type"`                        // The object's type key, empty when its type is gone. Absent on a type row.
+	Key        string         `json:"key,omitempty"`               // Type rows only: the type key. search_space with it as type lists the type's objects; create_object with it as type adds one.
+	PluralName string         `json:"plural_name,omitempty"`       // Type rows only: the type's plural name, empty when it has none.
+	SpaceId    string         `json:"space_id,omitempty"`
+	Discussion string         `json:"discussion,omitempty"` // Search rows only: the object's discussion (comment thread) chat id, when it has one. Read and post through the chat routes with it as chat_id.
+	Properties map[string]any `json:"properties,omitempty"`
+}
+
+// RowKindType is the Kind of a row that is a type, not an object.
+const RowKindType = "type"
+
+// objectRowWire is an object row on the wire: the row every list served
+// before type rows existed, byte for byte (type is present even when empty).
+type objectRowWire struct {
 	Id         string         `json:"id"`
 	Name       string         `json:"name"`
 	Type       string         `json:"type"`
 	SpaceId    string         `json:"space_id,omitempty"`
-	Discussion string         `json:"discussion,omitempty"` // Search rows only: the object's discussion (comment thread) chat id, when it has one. Read and post through the chat routes with it as chat_id.
+	Discussion string         `json:"discussion,omitempty"`
 	Properties map[string]any `json:"properties,omitempty"`
+}
+
+// typeRowWire is a type row on the wire: kind, key and plural_name always
+// (plural_name empty when the type has none), no type, properties or
+// discussion.
+type typeRowWire struct {
+	Id         string `json:"id"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind"`
+	Key        string `json:"key"`
+	PluralName string `json:"plural_name"`
+	SpaceId    string `json:"space_id,omitempty"`
+}
+
+// MarshalJSON writes a type row (Kind set) in the type row's shape and any
+// other row in the object row's.
+func (r ObjectRow) MarshalJSON() ([]byte, error) {
+	if r.Kind != "" {
+		return json.Marshal(typeRowWire{Id: r.Id, Name: r.Name, Kind: r.Kind, Key: r.Key, PluralName: r.PluralName, SpaceId: r.SpaceId})
+	}
+	return json.Marshal(objectRowWire{Id: r.Id, Name: r.Name, Type: r.Type, SpaceId: r.SpaceId, Discussion: r.Discussion, Properties: r.Properties})
 }
 
 // SpaceRow is a minimal space list row. Description rides the row because
@@ -271,12 +345,15 @@ type ListSpacesResponse struct {
 	HasNotGrantedSpaces bool `json:"has_not_granted_spaces"` // True when other live user spaces are excluded by this key's grant, independently of the requested page. Ask the user to grant access if a requested space is missing.
 }
 
-// Space is the space shape shared by GET-one and the space mutations
-// ({id, name, description}). gatewayUrl and
-// networkId are client-infrastructure fields, deliberately absent from v2
-// (they remain reachable via v1). On a dry run (C9) nothing is committed:
-// Id stays empty and DryRun is true.
+// Space describes one live space for the caller.
 type Space struct {
+	SpaceRow
+	Role        string `json:"role" readonly:"true" enums:"owner,admin,editor,viewer,no_permissions" binding:"required"` // The caller's role, or no_permissions until their participant is indexed.
+	MemberCount int    `json:"member_count" readonly:"true" minimum:"0" binding:"required"`                              // Number of active participants in the local index.
+}
+
+// SpaceReceipt describes a space creation or update, including a dry run.
+type SpaceReceipt struct {
 	Id          string `json:"id,omitempty"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
@@ -438,6 +515,8 @@ type CreateResult struct {
 	Key    string `json:"key,omitempty"`  // identity key (types, properties)
 	Etag   string `json:"etag,omitempty"` // etag of the created object
 	DryRun bool   `json:"dry_run,omitempty"`
+	// The anytype:// link that opens the created object in the Anytype app, with full ids, to give to a person. Set by object, collection, query and template creates, not on a dry run.
+	Link string `json:"link,omitempty"`
 	// True when a delete removes the object for good instead of moving it to the Bin, or would on a dry run.
 	Permanent bool         `json:"permanent,omitempty"`
 	Created   *SideEffects `json:"created,omitempty"`
@@ -504,7 +583,7 @@ type TemplateRow struct {
 	Name string `json:"name"`
 	// Key of the type this template starts an object of.
 	TemplateFor string `json:"template_for,omitempty"`
-	// True when this is the type's default_template, the one a create with no template of its own starts from.
+	// True when this is the type's default_template, the one a create without a body or template starts from.
 	Default bool `json:"default,omitempty"`
 }
 
@@ -577,16 +656,24 @@ type UploadFileRequest struct {
 // FileUploadResult is the POST files response: the file object id that
 // file/image blocks and iconImage values need (R11).
 //
+// storage is the space's quota with this file counted (syncstatus.go). It
+// carries no field comment: swag moves a comment on a $ref field onto the
+// shared Storage schema. over_limit is a pointer so that false is served:
+// present whenever the verdict could be made, absent when it could not.
+//
 // mime_type is v2's OWN response field and follows C2's snake_case. The
 // query surface's `mimeType` field alias (object.go v2FieldAliases) is a
 // different thing wearing the same word — the FORMAT's file-block field
 // name — and is renamed on the anyblock branch, not here.
 type FileUploadResult struct {
-	Id       string `json:"id"`
-	Name     string `json:"name,omitempty"`
-	MimeType string `json:"mime_type,omitempty"`
-	Size     int64  `json:"size,omitempty"`
-	DryRun   bool   `json:"dry_run,omitempty"`
+	Id        string   `json:"id,omitempty"` // Dry runs store nothing and omit id.
+	Name      string   `json:"name,omitempty"`
+	MimeType  string   `json:"mime_type,omitempty"`
+	Size      int64    `json:"size,omitempty"`
+	DryRun    bool     `json:"dry_run,omitempty"`
+	Storage   *Storage `json:"storage,omitempty"`
+	OverLimit *bool    `json:"over_limit,omitempty"` // True if the file won't fit. It then stays local until backup has room. Present whenever fit can be estimated. Dry runs count bytes as new.
+	Note      string   `json:"note,omitempty"`       // How to fix over_limit=true.
 }
 
 //
@@ -615,11 +702,13 @@ type SearchRequest struct {
 // DiffStats summarizes what a mutation changed: the
 // accidental-full-rewrite signal on PUT, the receipt on PATCH.
 type DiffStats struct {
-	BlocksAdded       int `json:"blocks_added"`
-	BlocksRemoved     int `json:"blocks_removed"`
-	BlocksChanged     int `json:"blocks_changed"`
-	BlocksMoved       int `json:"blocks_moved"`
-	PropertiesChanged int `json:"properties_changed"`
+	// Whether the page or template width override, or the type's default width, changed.
+	LayoutWidthChanged bool `json:"layout_width_changed,omitempty"`
+	BlocksAdded        int  `json:"blocks_added"`
+	BlocksRemoved      int  `json:"blocks_removed"`
+	BlocksChanged      int  `json:"blocks_changed"`
+	BlocksMoved        int  `json:"blocks_moved"`
+	PropertiesChanged  int  `json:"properties_changed"`
 	// Collection members the batch added, as a set difference; absent means none
 	ItemsAdded int `json:"items_added,omitempty"`
 	// Collection members the batch removed, as a set difference; absent means none
@@ -676,21 +765,28 @@ type TypeChange struct {
 // one concept, one discovery slot (§5), the artifact the GBNF
 // conversion consumes.
 type SchemaEntry struct {
-	Kind     string          `json:"kind"`
-	Endpoint string          `json:"endpoint"`
-	Schema   json.RawMessage `json:"schema" swaggertype:"object"`
-	Example  json.RawMessage `json:"example" swaggertype:"object"`
+	Kind string `json:"kind"`
+	// The route the schema's document is sent to; absent on a guide
+	Endpoint string `json:"endpoint,omitempty"`
+	// The strict generation schema; absent on a guide
+	Schema json.RawMessage `json:"schema,omitempty" swaggertype:"object"`
+	// One worked example the endpoint accepts; absent on a guide
+	Example json.RawMessage `json:"example,omitempty" swaggertype:"object"`
 	// An op schema's example wrapped as the request body it is sent in
 	ExampleBody     json.RawMessage `json:"example_body,omitempty" swaggertype:"object"`
 	Grammar         string          `json:"grammar,omitempty"`
 	GrammarExamples []string        `json:"grammar_examples,omitempty"`
+	// A guide kind's markdown text, served without endpoint, schema or example
+	Guide string `json:"guide,omitempty"`
 }
 
 // SchemaIndex is the GET /v2/schemas payload. Ops lists the PATCH
-// ops (per-op schemas at /v2/schemas/ops/{op}).
+// ops (per-op schemas at /v2/schemas/ops/{op}); Guides lists the markdown
+// guides served under the same route, which have no schema.
 type SchemaIndex struct {
-	Kinds []SchemaIndexEntry `json:"kinds"`
-	Ops   []SchemaIndexEntry `json:"ops,omitempty"`
+	Kinds  []SchemaIndexEntry `json:"kinds"`
+	Ops    []SchemaIndexEntry `json:"ops,omitempty"`
+	Guides []SchemaGuideEntry `json:"guides,omitempty"`
 }
 
 // SchemaIndexEntry is one row of the schema index.
@@ -698,6 +794,14 @@ type SchemaIndexEntry struct {
 	Kind     string `json:"kind"`
 	Endpoint string `json:"endpoint"`
 	Url      string `json:"url"`
+}
+
+// SchemaGuideEntry is one guide of the schema index: read it with the
+// schema lookup under its kind.
+type SchemaGuideEntry struct {
+	Kind        string `json:"kind"`
+	Description string `json:"description"`
+	Url         string `json:"url"`
 }
 
 //
@@ -716,6 +820,11 @@ var outputOnlyPropertyKeys = map[string]bool{
 	"coverId": true, "coverType": true, "createdDate": true,
 	"lastModifiedDate": true, "creator": true, "isArchived": true,
 	"resolvedLayout": true,
+	// which app authored the latest change: derived from that change, so a
+	// set or an unset would make the object contradict its own history.
+	// (lastModifiedBy needs no entry: the codec drops it from a document
+	// before any op sees it. The codec does not know this key yet.)
+	"lastModifiedVia": true,
 }
 
 // IsUnwritableProperty reports whether set_properties can never change a

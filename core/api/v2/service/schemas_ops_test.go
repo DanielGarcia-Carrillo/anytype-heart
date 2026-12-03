@@ -558,7 +558,7 @@ func TestDiffEditDocs(t *testing.T) {
 // check passed on a payload channel and would have survived update_block
 // losing both `id` and `match`.
 var v2ObjectLevelOps = map[string]bool{
-	"set_properties": true, "set_type": true, "add_items": true, "remove_items": true,
+	"set_properties": true, "set_layout_width": true, "set_type": true, "add_items": true, "remove_items": true,
 }
 
 func addressingChannels(t *testing.T, entry v2model.SchemaEntry) []string {
@@ -716,7 +716,10 @@ func TestUnknownOpMemberNamesTheMembers(t *testing.T) {
 		apiErr := v2Err(t, err)
 		require.NotEmpty(t, apiErr.Issues)
 		issue := apiErr.Issues[0]
-		assert.True(t, strings.HasSuffix(issue.Path, ".zz_probe"), "the path names the member: %q", issue.Path)
+		// each channel's own syntax: ops[0].zz_probe on objects, the pointer
+		// /ops/0/zz_probe on types
+		assert.True(t, strings.HasSuffix(issue.Path, ".zz_probe") || strings.HasSuffix(issue.Path, "/zz_probe"),
+			"the path names the member: %q", issue.Path)
 		m := takes.FindStringSubmatch(issue.Message)
 		require.NotNil(t, m, "the refusal names the members: %q", issue.Message)
 		assert.Equal(t, op, m[1])
@@ -760,7 +763,7 @@ func TestUnknownOpMemberNamesTheMembers(t *testing.T) {
 			patchBody(`{"op":"set_properties","properties":{"status":"Done"}}`), "", false, true)
 		require.Error(t, err)
 		issue := v2Err(t, err).Issues[0]
-		assert.Equal(t, `unknown key "properties" — set_properties takes set, unset, add, remove`, issue.Message)
+		assert.Equal(t, `unknown key "properties" — set_properties takes set, unset, add, remove, layout_width_percent`, issue.Message)
 		assert.Contains(t, issue.Hint, `values to write go under set`)
 	})
 }

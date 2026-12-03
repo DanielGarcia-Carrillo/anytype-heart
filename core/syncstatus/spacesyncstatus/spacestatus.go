@@ -12,6 +12,8 @@ Scope: global
 - Deduplicates identical events before broadcasting
 
 ## Background Tasks
+- start goroutine (Run): after startDelay, broadcasts the status of every loaded space, then starts
+  periodicCall; Close waits for it, as it reads the object store
 - periodicCall: processes queued Refresh requests every 1s (update)
 
 ## Documentation
@@ -26,6 +28,7 @@ Status computation priority (highest wins):
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -35,12 +38,16 @@ import (
 	"github.com/anyproto/any-sync/util/periodicsync"
 	"github.com/samber/lo"
 
+	"github.com/anyproto/anytype-heart/core/anytype/account"
+	"github.com/anyproto/anytype-heart/core/domain"
 	"github.com/anyproto/anytype-heart/core/event"
 	"github.com/anyproto/anytype-heart/core/files/filespaceusage"
 	"github.com/anyproto/anytype-heart/core/session"
 	"github.com/anyproto/anytype-heart/core/syncstatus/nodestatus"
 	"github.com/anyproto/anytype-heart/core/syncstatus/syncsubscriptions"
 	"github.com/anyproto/anytype-heart/pb"
+	"github.com/anyproto/anytype-heart/pkg/lib/database"
+	"github.com/anyproto/anytype-heart/pkg/lib/localstore/objectstore"
 	"github.com/anyproto/anytype-heart/pkg/lib/logging"
 	"github.com/anyproto/anytype-heart/util/slice"
 )
@@ -53,6 +60,16 @@ type Updater interface {
 	app.ComponentRunnable
 	Refresh(spaceId string)
 	UpdateMissingIds(spaceId string, ids []string)
+	// SpaceStatus computes the space's sync status now: the value the app is
+	// sent for it, except the storage warning. That warning reads the
+	// account's usage, which can wait on the backup node, and judges the
+	// caller's own account whatever the space. The counts are read from the
+	// store by the filters of the app's subscriptions, without creating any:
+	// a read must not leave live subscriptions behind for every space it
+	// touches. connectionChecked is false while no connection to the space's
+	// node has been tried yet: the app then shows the connection as fine. It
+	// broadcasts nothing.
+	SpaceStatus(spaceId string) (status *pb.EventSpaceSyncStatusUpdate, connectionChecked bool, err error)
 }
 
 type NodeUsage interface {
@@ -64,6 +81,10 @@ type SpaceIdGetter interface {
 	app.Component
 	TechSpaceId() string
 	AllLoadedSpaceIds() []string
+}
+
+type accountIdGetter interface {
+	AccountID() string
 }
 
 type NetworkConfig interface {
@@ -78,6 +99,10 @@ type spaceSyncStatus struct {
 	nodeConf      nodeconf.Service
 	nodeUsage     NodeUsage
 	subs          syncsubscriptions.SyncSubscriptions
+	// objectStore and accountService serve SpaceStatus, which counts from the
+	// store instead of the subscriptions
+	objectStore    objectstore.ObjectStore
+	accountService accountIdGetter
 
 	spaceIdGetter  SpaceIdGetter
 	curStatuses    map[string]struct{}
@@ -89,13 +114,23 @@ type spaceSyncStatus struct {
 	startDelay     time.Duration // delay before starting sync, can be overridden in tests
 	isLocal        bool
 	closeCh        chan struct{}
+	// ctx is canceled by Close: a node usage lookup, which may wait for the file node, does not hold
+	// up the app's stop
+	ctx       context.Context
+	ctxCancel context.CancelFunc
+	// startDone is made by Run and closed when its goroutine is over: it sent the start events and
+	// ran periodicCall, or Close came first
+	startDone chan struct{}
 }
 
 func NewSpaceSyncStatus() Updater {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &spaceSyncStatus{
 		loopInterval: time.Second * 1,
 		startDelay:   time.Second * 3,
 		closeCh:      make(chan struct{}),
+		ctx:          ctx,
+		ctxCancel:    cancel,
 	}
 }
 
@@ -107,6 +142,8 @@ func (s *spaceSyncStatus) Init(a *app.App) (err error) {
 	s.nodeUsage = app.MustComponent[NodeUsage](a)
 	s.curStatuses = make(map[string]struct{})
 	s.subs = app.MustComponent[syncsubscriptions.SyncSubscriptions](a)
+	s.objectStore = app.MustComponent[objectstore.ObjectStore](a)
+	s.accountService = app.MustComponent[account.Service](a)
 	s.missingIds = make(map[string][]string)
 	s.lastSentEvents = make(map[string]pb.EventSpaceSyncStatusUpdate)
 	s.spaceIdGetter = app.MustComponent[SpaceIdGetter](a)
@@ -136,16 +173,30 @@ func (s *spaceSyncStatus) UpdateMissingIds(spaceId string, ids []string) {
 }
 
 func (s *spaceSyncStatus) Run(ctx context.Context) (err error) {
+	s.startDone = make(chan struct{})
 	go func() {
+		defer close(s.startDone)
 		select {
 		case <-time.After(s.startDelay):
 		case <-s.closeCh:
 			return
 		}
 		s.sendStartEvent(s.spaceIdGetter.AllLoadedSpaceIds())
+		if s.isClosing() {
+			return
+		}
 		s.periodicCall.Run()
 	}()
 	return
+}
+
+func (s *spaceSyncStatus) isClosing() bool {
+	select {
+	case <-s.closeCh:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *spaceSyncStatus) getMissingIds(spaceId string) []string {
@@ -170,11 +221,62 @@ func (s *spaceSyncStatus) update(ctx context.Context) error {
 }
 
 func (s *spaceSyncStatus) sendEventToSession(spaceId, token string) {
+	s.eventSender.SendToSession(token, event.NewEventSingleMessage(spaceId, &pb.EventMessageValueOfSpaceSyncStatusUpdate{
+		SpaceSyncStatusUpdate: s.appStatus(spaceId),
+	}))
+}
+
+func (s *spaceSyncStatus) SpaceStatus(spaceId string) (*pb.EventSpaceSyncStatusUpdate, bool, error) {
 	if s.isLocal {
-		s.sendLocalOnlyEventToSession(spaceId, token)
-		return
+		return localOnlyEvent(spaceId), true, nil
 	}
-	params := syncParams{
+	_, checked := s.nodeStatus.TryGetNodeStatus(spaceId)
+	params, err := s.storeParams(spaceId)
+	if err != nil {
+		return nil, false, fmt.Errorf("sync counts of space %s: %w", spaceId, err)
+	}
+	return s.makeSyncEvent(spaceId, params), checked, nil
+}
+
+// storeParams reads the inputs of the space's status with the counts taken
+// from the store at one moment, and no storage warning: its input reads as
+// all of the storage left.
+func (s *spaceSyncStatus) storeParams(spaceId string) (syncParams, error) {
+	index := s.objectStore.SpaceIndex(spaceId)
+	pendingIds, _, err := index.QueryObjectIds(database.Query{Filters: syncsubscriptions.SyncingObjectsFilters()})
+	if err != nil {
+		return syncParams{}, fmt.Errorf("query objects not in sync: %w", err)
+	}
+	_, refused, err := index.QueryObjectIds(database.Query{Filters: syncsubscriptions.LimitedFilesFilters()})
+	if err != nil {
+		return syncParams{}, fmt.Errorf("query files refused for the limit: %w", err)
+	}
+	me := domain.NewParticipantId(spaceId, s.accountService.AccountID())
+	_, uploading, err := index.QueryObjectIds(database.Query{Filters: syncsubscriptions.UploadingFilesFilters(me)})
+	if err != nil {
+		return syncParams{}, fmt.Errorf("query files uploading: %w", err)
+	}
+	return syncParams{
+		bytesLeftPercentage: 1,
+		connectionStatus:    s.nodeStatus.GetNodeStatus(spaceId),
+		compatibility:       s.nodeConf.NetworkCompatibilityStatus(),
+		objectsSyncingCount: syncsubscriptions.SyncingObjectsCount(pendingIds, s.getMissingIds(spaceId)),
+		notSyncedFilesCount: refused,
+		uploadingFilesCount: uploading,
+	}, nil
+}
+
+// appStatus computes the status the app is sent, from its subscriptions.
+func (s *spaceSyncStatus) appStatus(spaceId string) *pb.EventSpaceSyncStatusUpdate {
+	if s.isLocal {
+		return localOnlyEvent(spaceId)
+	}
+	return s.makeSyncEvent(spaceId, s.currentParams(spaceId))
+}
+
+// currentParams reads the inputs of the space's status from their sources
+func (s *spaceSyncStatus) currentParams(spaceId string) syncParams {
+	return syncParams{
 		bytesLeftPercentage: s.getBytesLeftPercentage(spaceId),
 		connectionStatus:    s.nodeStatus.GetNodeStatus(spaceId),
 		compatibility:       s.nodeConf.NetworkCompatibilityStatus(),
@@ -182,25 +284,23 @@ func (s *spaceSyncStatus) sendEventToSession(spaceId, token string) {
 		notSyncedFilesCount: s.getNotSyncedFilesCount(spaceId),
 		uploadingFilesCount: s.getUploadingFilesCount(spaceId),
 	}
-	s.eventSender.SendToSession(token, event.NewEventSingleMessage(spaceId, &pb.EventMessageValueOfSpaceSyncStatusUpdate{
-		SpaceSyncStatusUpdate: s.makeSyncEvent(spaceId, params),
-	}))
+}
+
+func localOnlyEvent(spaceId string) *pb.EventSpaceSyncStatusUpdate {
+	return &pb.EventSpaceSyncStatusUpdate{
+		Id:      spaceId,
+		Status:  pb.EventSpace_Offline,
+		Network: pb.EventSpace_LocalOnly,
+	}
 }
 
 func (s *spaceSyncStatus) sendStartEvent(spaceIds []string) {
 	for _, id := range spaceIds {
+		if s.isClosing() {
+			return
+		}
 		s.updateSpaceSyncStatus(id)
 	}
-}
-
-func (s *spaceSyncStatus) sendLocalOnlyEvent(spaceId string) {
-	s.broadcast(event.NewEventSingleMessage(spaceId, &pb.EventMessageValueOfSpaceSyncStatusUpdate{
-		SpaceSyncStatusUpdate: &pb.EventSpaceSyncStatusUpdate{
-			Id:      spaceId,
-			Status:  pb.EventSpace_Offline,
-			Network: pb.EventSpace_LocalOnly,
-		},
-	}))
 }
 
 func eventsEqual(a, b pb.EventSpaceSyncStatusUpdate) bool {
@@ -223,16 +323,6 @@ func (s *spaceSyncStatus) broadcast(event *pb.Event) {
 		return
 	}
 	s.eventSender.Broadcast(event)
-}
-
-func (s *spaceSyncStatus) sendLocalOnlyEventToSession(spaceId, token string) {
-	s.eventSender.SendToSession(token, event.NewEventSingleMessage(spaceId, &pb.EventMessageValueOfSpaceSyncStatusUpdate{
-		SpaceSyncStatusUpdate: &pb.EventSpaceSyncStatusUpdate{
-			Id:      spaceId,
-			Status:  pb.EventSpace_Offline,
-			Network: pb.EventSpace_LocalOnly,
-		},
-	}))
 }
 
 func (s *spaceSyncStatus) Refresh(spaceId string) {
@@ -269,35 +359,35 @@ func (s *spaceSyncStatus) getUploadingFilesCount(spaceId string) int {
 }
 
 func (s *spaceSyncStatus) getBytesLeftPercentage(spaceId string) float64 {
-	nodeUsage, err := s.nodeUsage.GetNodeUsage(context.Background())
+	nodeUsage, err := s.nodeUsage.GetNodeUsage(s.ctx)
 	if err != nil {
-		log.Errorf("failed to get node usage: %s", err)
+		if s.ctx.Err() == nil {
+			log.Errorf("failed to get node usage: %s", err)
+		}
 		return 0
 	}
 	return float64(nodeUsage.Usage.BytesLeft) / float64(nodeUsage.Usage.AccountBytesLimit)
 }
 
 func (s *spaceSyncStatus) updateSpaceSyncStatus(spaceId string) {
-	if s.isLocal {
-		s.sendLocalOnlyEvent(spaceId)
+	status := s.appStatus(spaceId)
+	// Close canceled the node usage lookup: the status may be wrong, and it is not needed any more
+	if s.isClosing() {
 		return
 	}
-	missingObjects := s.getMissingIds(spaceId)
-	params := syncParams{
-		bytesLeftPercentage: s.getBytesLeftPercentage(spaceId),
-		connectionStatus:    s.nodeStatus.GetNodeStatus(spaceId),
-		compatibility:       s.nodeConf.NetworkCompatibilityStatus(),
-		objectsSyncingCount: s.getObjectSyncingObjectsCount(spaceId, missingObjects),
-		notSyncedFilesCount: s.getNotSyncedFilesCount(spaceId),
-		uploadingFilesCount: s.getUploadingFilesCount(spaceId),
-	}
 	s.broadcast(event.NewEventSingleMessage(spaceId, &pb.EventMessageValueOfSpaceSyncStatusUpdate{
-		SpaceSyncStatusUpdate: s.makeSyncEvent(spaceId, params),
+		SpaceSyncStatusUpdate: status,
 	}))
 }
 
 func (s *spaceSyncStatus) Close(ctx context.Context) (err error) {
 	close(s.closeCh)
+	s.ctxCancel()
+	// the start goroutine reads the object store, which closes after this component, and it runs
+	// periodicCall, which must not start after the Close below; nil when Run did not run
+	if s.startDone != nil {
+		<-s.startDone
+	}
 	s.periodicCall.Close()
 	return
 }
@@ -336,7 +426,7 @@ func (s *spaceSyncStatus) makeSyncEvent(spaceId string, params syncParams) *pb.E
 	return &pb.EventSpaceSyncStatusUpdate{
 		Id:                    spaceId,
 		Status:                status,
-		Network:               mapNetworkMode(s.networkConfig.GetNetworkMode()),
+		Network:               MapNetworkMode(s.networkConfig.GetNetworkMode()),
 		Error:                 err,
 		SyncingObjectsCounter: syncingObjectsCount,
 		NotSyncedFilesCounter: int64(params.notSyncedFilesCount),
@@ -344,7 +434,9 @@ func (s *spaceSyncStatus) makeSyncEvent(spaceId string, params syncParams) *pb.E
 	}
 }
 
-func mapNetworkMode(mode pb.RpcAccountNetworkMode) pb.EventSpaceNetwork {
+// MapNetworkMode maps the account's network mode to the network a space
+// syncs to, as the app is told.
+func MapNetworkMode(mode pb.RpcAccountNetworkMode) pb.EventSpaceNetwork {
 	switch mode {
 	case pb.RpcAccount_LocalOnly:
 		return pb.EventSpace_LocalOnly

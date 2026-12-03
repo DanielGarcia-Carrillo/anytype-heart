@@ -3,6 +3,7 @@ package apicore
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/anyproto/anytype-heart/core/block/editor/state"
 	"github.com/anyproto/anytype-heart/core/domain"
@@ -72,6 +73,11 @@ type ObjectRead struct {
 	BlocksRefused     error
 	DetailsRefused    error
 	TypeChangeRefused error
+	// DeleteRefused is the delete restriction's verdict from the same read:
+	// what the archive and delete RPCs check, so a dry run of a delete
+	// reaches the same conclusion as the real one.
+	DeleteRefused  error
+	PublishRefused error
 }
 
 // EditNeeds declares which object-level restriction axes an edit touches, so
@@ -205,7 +211,18 @@ type ObjectMutator interface {
 	// the adapter re-checks them under the lock (the apply itself runs
 	// without object-level restriction checks, so this gate is the only one).
 	MutateObject(ctx context.Context, spaceId string, objectId string, needs EditNeeds, apply func(edit ObjectEdit) error) (heads []string, err error)
+	// SetTypeDetails applies a partial type document's native detail updates
+	// together, after checking editability and the caller's heads under the lock.
+	SetTypeDetails(ctx context.Context, spaceId, objectId string, details []domain.Detail, checkHeads func([]string) error) error
 }
+
+// ObjectArchivedError reports that the locked object is in the Bin. The API
+// uses the object's kind to identify the available restore operation.
+type ObjectArchivedError struct {
+	SbType model.SmartBlockType
+}
+
+func (e *ObjectArchivedError) Error() string { return "object is in the Bin" }
 
 // ObjectProvenance reads an object's creator provenance from validated
 // change storage — never from details (APIV2_OBJECT_DELETE.md §10). It is
@@ -237,6 +254,13 @@ type Provenance struct {
 	// the object, so destroying it destroys their work too. Only evaluated
 	// when AccountMatch holds.
 	EditedByOthers bool
+}
+
+type WebPublisher interface {
+	Publish(ctx context.Context, spaceId, objectId, slug string, joinSpace bool) (domain.PublishResult, error)
+	ListPublications(ctx context.Context, spaceId string) ([]domain.Publication, error)
+	GetStatus(ctx context.Context, spaceId, objectId string) (*pb.RpcPublishingPublishState, error)
+	Unpublish(ctx context.Context, spaceId, objectId string) error
 }
 
 type ClientCommands interface {
@@ -409,4 +433,58 @@ type Widgets interface {
 	// (heart's own RPC can) is refused with ErrWidgetRetargeted rather than
 	// removed under a stale name. The removed entry is answered.
 	DeleteWidget(ctx context.Context, spaceId string, scope WidgetScope, widgetId string, expectedTarget string) (WidgetEntry, error)
+}
+
+// SpaceLoads is the bounded-wait port of API v2 (APIV2_SPACE_STREAM.md §3.4):
+// a request that needs a loaded space waits for the load through it, under a
+// deadline of its own, before it calls anything that would wait without one.
+type SpaceLoads interface {
+	// WaitLoaded returns nil once the space is loaded on this device. It
+	// waits for a load in progress for as long as ctx allows and returns the
+	// load's error, or ctx's, otherwise. For a loaded space it does not wait,
+	// so a ctx already done makes it a readiness probe that answers at once.
+	WaitLoaded(ctx context.Context, spaceId string) error
+}
+
+// SyncStatus is the sync-state port of API v2: the sync status the app shows
+// for a space, and the storage quota the space's file uploads count against.
+// No read waits on the backup node.
+type SyncStatus interface {
+	// Network is where the account's spaces sync to.
+	Network() pb.EventSpaceNetwork
+	// SpaceSyncStatus computes the space's sync status now: the value the
+	// app is sent for it, without the app's storage warning, counted from
+	// the store without creating subscriptions. connectionChecked is false
+	// while no connection to the space's node has been tried yet; the status
+	// then shows the connection as fine.
+	SpaceSyncStatus(spaceId string) (status *pb.EventSpaceSyncStatusUpdate, connectionChecked bool, err error)
+	// SpaceStorage is the quota the space's uploads count against, as the
+	// backup node last reported it: the space owner's, or in a one-to-one
+	// space the caller's own. ok is false when there is none to report:
+	// local-only mode, or the node has not answered for the space yet.
+	SpaceStorage(spaceId string) (storage SpaceStorage, ok bool, err error)
+}
+
+// SpaceStorage is a space's storage quota as the backup node reported it.
+type SpaceStorage struct {
+	LimitBytes int64
+	// NodeUsedBytes is the usage against LimitBytes as the node reported it
+	// at ReportedAt. Uploads still queued or in flight are not in it.
+	NodeUsedBytes int64
+	// Confirmed holds the uploads confirmed lately, by file object id.
+	// Shared: do not change it.
+	Confirmed  map[string]ConfirmedUpload
+	ReportedAt time.Time
+	// PlanLimit is true when the caller's account report shows its whole
+	// limit shared by its spaces, none given a limit of its own: for a space
+	// the caller pays for, a plan upgrade then raises the limit. False when
+	// not so, or not known.
+	PlanLimit bool
+}
+
+// ConfirmedUpload is an upload the node confirmed.
+type ConfirmedUpload struct {
+	Bytes int64
+	// InReport is true when NodeUsedBytes already includes the upload.
+	InReport bool
 }

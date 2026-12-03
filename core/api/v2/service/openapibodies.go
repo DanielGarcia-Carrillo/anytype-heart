@@ -85,6 +85,8 @@ var openAPIBodyRecipes = map[string]func(c *openAPIBodyComposer) (json.RawMessag
 		return c.anyOf("the flat type body, or the interchange document with kind object_type",
 			func() (json.RawMessage, error) {
 				return c.kindWith("type", func(root map[string]any) error {
+					props := root["properties"].(map[string]any)
+					props["layout_width_percent"].(map[string]any)["type"] = "number"
 					root["required"] = []string{"name"}
 					return nil
 				})
@@ -99,7 +101,8 @@ var openAPIBodyRecipes = map[string]func(c *openAPIBodyComposer) (json.RawMessag
 				// the same flat body as create, minus api_key: the slug is
 				// identity and the patch refuses it
 				return c.kindWith("type", func(root map[string]any) error {
-					delete(root["properties"].(map[string]any), "api_key")
+					props := root["properties"].(map[string]any)
+					delete(props, "api_key")
 					root["description"] = "the flat body, every member optional; at least one"
 					return nil
 				})
@@ -111,7 +114,17 @@ var openAPIBodyRecipes = map[string]func(c *openAPIBodyComposer) (json.RawMessag
 	},
 	v2model.OpCreateObject: func(c *openAPIBodyComposer) (json.RawMessage, error) {
 		return c.anyOf("the shortcut body, or a full AnyBlock document; a member only the document has, such as blocks, picks the document form",
-			func() (json.RawMessage, error) { return c.kind("shortcut") },
+			func() (json.RawMessage, error) {
+				// the icon is the document's member, which the document
+				// branch's skeleton declares by JSON kind alone; spelled the
+				// same way here it is one root entry and a marker in the tool
+				// listing rather than the shape twice. get_schema with kind
+				// shortcut serves the whole shape
+				return c.kindWith("shortcut", func(root map[string]any) error {
+					root["properties"].(map[string]any)["icon"] = map[string]any{"type": "object"}
+					return nil
+				})
+			},
 			func() (json.RawMessage, error) {
 				return c.pointer("object", "a full AnyBlock document: properties, and blocks in preorder. It takes the shortcut's template member too")
 			})
@@ -349,6 +362,11 @@ func (c *openAPIBodyComposer) pointer(kind, what string) (json.RawMessage, error
 		"properties":           skeleton,
 		"additionalProperties": true,
 	}
+	if kind == "type_document" {
+		// The open document branch must not accept a flat width that the
+		// create shortcut rejected. A type document sets width under type_settings.
+		body["not"] = map[string]any{"required": []string{"layout_width_percent"}}
+	}
 	if len(required) > 0 {
 		body["required"] = required
 	}
@@ -400,11 +418,22 @@ func kindSkeleton(kind string) (map[string]any, []string, error) {
 			continue
 		}
 		if v, ok := member["const"]; ok {
-			skeleton[name] = map[string]any{"const": v}
+			skeleton[name] = kindDescribed(name, map[string]any{"const": v}, member)
 			continue
 		}
 		if v, ok := member["enum"].([]any); ok && len(v) <= maxSkeletonEnum {
-			skeleton[name] = map[string]any{"enum": v}
+			skeleton[name] = kindDescribed(name, map[string]any{"enum": v}, member)
+			continue
+		}
+		if name == "layout_width_percent" {
+			skeleton[name] = member
+			continue
+		}
+		if kind == "type_document" && name == "type_settings" {
+			settings := resolve(member)["properties"].(map[string]any)
+			skeleton[name] = map[string]any{"type": "object", "properties": map[string]any{
+				"layout_width_percent": settings["layout_width_percent"],
+			}}
 			continue
 		}
 		switch resolve(member)["type"] {
@@ -440,6 +469,17 @@ func kindSkeleton(kind string) (map[string]any, []string, error) {
 		skeleton[name] = listed
 	}
 	return skeleton, required, nil
+}
+
+// kindDescribed carries the `kind` member's description onto its skeleton:
+// its name invites a wrong value (create_object's kind, which an ordinary
+// object omits, drew kind "object"). Other members' descriptions stay with
+// the lookup, as the skeleton's budget asks.
+func kindDescribed(name string, skeleton, member map[string]any) map[string]any {
+	if d, ok := member["description"].(string); ok && d != "" && name == "kind" {
+		skeleton["description"] = d
+	}
+	return skeleton
 }
 
 // envelope is `{"ops":[…]}` with the op vocabulary closed and each op's

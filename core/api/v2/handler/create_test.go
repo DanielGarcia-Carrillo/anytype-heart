@@ -58,6 +58,30 @@ func TestCreateObjectHandler(t *testing.T) {
 		assert.NotEmpty(t, w.Header().Get("ETag"))
 	})
 
+	t.Run("the receipt carries the link, in the REST encoding every receipt has", func(t *testing.T) {
+		// given
+		fx := newV2HandlerFixture(t)
+		fx.router.POST("/v2/spaces/:space_id/objects", withDryRunFlag(), CreateObjectHandler(fx.svc))
+		fx.creatorMock.EXPECT().CreateObjectFromSnapshot(mock.Anything, "space1", mock.Anything, mock.Anything).
+			Return(apicore.CreateOutcome{Id: "newObj"}, nil)
+		fx.readerMock.EXPECT().ReadObject(mock.Anything, "space1", "newObj").
+			Return(apicore.ObjectRead{Heads: []string{"h"}}, nil)
+
+		// when
+		req := httptest.NewRequest(http.MethodPost, "/v2/spaces/space1/objects",
+			strings.NewReader(`{"type":"task","name":"Buy milk"}`))
+		w := httptest.NewRecorder()
+		fx.router.ServeHTTP(w, req)
+
+		// then: REST bytes are what c.JSON writes for every receipt; the MCP
+		// full tier is where a model sees the ampersand as itself
+		require.Equal(t, http.StatusCreated, w.Code)
+		var got v2model.CreateResult
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+		assert.Equal(t, "anytype://object?objectId=newObj&spaceId=space1", got.Link)
+		assert.Contains(t, w.Body.String(), `objectId=newObj\u0026spaceId=space1`)
+	})
+
 	t.Run("dry_run responds 200 and commits nothing", func(t *testing.T) {
 		// given: no creator expectations — a create call would fail the test
 		fx := newV2HandlerFixture(t)
@@ -169,6 +193,22 @@ func TestPhase2StrictBinding(t *testing.T) {
 		assert.Equal(t, v2model.CodeValidationFailed, got.Code)
 		require.NotEmpty(t, got.Issues, "bind failures must speak C6 — the gin text had no issues array")
 		assert.Equal(t, "/option", got.Issues[0].Path, "the unknown field must be named")
+	})
+
+	t.Run("an unknown member name is one escaped pointer token", func(t *testing.T) {
+		// given: a member name holding "/" and "~", the two characters a
+		// JSON Pointer must escape
+		fx := newV2HandlerFixture(t)
+		fx.router.POST("/v2/spaces/:space_id/properties", withDryRunFlag(), CreatePropertyHandler(fx.svc))
+
+		// when
+		w := post(t, fx, "/v2/spaces/space1/properties", `{"name":"Priority","format":"text","a/b~c":1}`)
+
+		// then
+		require.Equal(t, http.StatusBadRequest, w.Code)
+		got := decode(t, w)
+		require.NotEmpty(t, got.Issues)
+		assert.Equal(t, "/a~1b~0c", got.Issues[0].Path)
 	})
 
 	t.Run("an unknown field on PATCH properties is a 400", func(t *testing.T) {

@@ -44,6 +44,17 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
       description: Request body exceeds this operation's documented cap
+    SpaceLoading:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      description: The space is still loading on this device (space_loading); retry after Retry-After
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
     RateLimited:
       content:
         application/json:
@@ -295,6 +306,24 @@ components:
         status:
           example: 500
           type: integer
+      type: object
+    PairingError:
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        object:
+          enum:
+          - error
+          type: string
+        status:
+          type: integer
+      required:
+      - code
+      - message
+      - object
+      - status
       type: object
     ForbiddenError:
       properties:
@@ -652,6 +681,11 @@ components:
         key:
           description: identity key (types, properties)
           type: string
+        link:
+          description: The anytype:// link that opens the created object in the Anytype
+            app, with full ids, to give to a person. Set by object, collection, query
+            and template creates, not on a dry run.
+          type: string
         permanent:
           description: True when a delete removes the object for good instead of moving
             it to the Bin, or would on a dry run.
@@ -704,6 +738,10 @@ components:
           description: Collection members the batch removed, as a set difference;
             absent means none
           type: integer
+        layout_width_changed:
+          description: Whether the page or template width override, or the type's
+            default width, changed.
+          type: boolean
         properties_changed:
           type: integer
       type: object
@@ -786,13 +824,24 @@ components:
         dry_run:
           type: boolean
         id:
+          description: Dry runs store nothing and omit id.
           type: string
         mime_type:
           type: string
         name:
           type: string
+        note:
+          description: How to fix over_limit=true.
+          type: string
+        over_limit:
+          description: True if the file won't fit. It then stays local until backup
+            has room. Present whenever fit can be estimated. Dry runs count bytes
+            as new.
+          type: boolean
         size:
           type: integer
+        storage:
+          $ref: '#/components/schemas/Storage'
       type: object
     Issue:
       properties:
@@ -911,6 +960,29 @@ components:
         data:
           items:
             $ref: '#/components/schemas/PropertyRow'
+          type: array
+          uniqueItems: false
+        has_more:
+          type: boolean
+        limit:
+          type: integer
+        message:
+          type: string
+        offset:
+          type: integer
+        total:
+          type: integer
+        warnings:
+          items:
+            $ref: '#/components/schemas/Issue'
+          type: array
+          uniqueItems: false
+      type: object
+    ListResponse-Publication:
+      properties:
+        data:
+          items:
+            $ref: '#/components/schemas/Publication'
           type: array
           uniqueItems: false
         has_more:
@@ -1079,7 +1151,21 @@ components:
           type: string
         id:
           type: string
+        key:
+          description: 'Type rows only: the type key. search_space with it as type
+            lists the type''s objects; create_object with it as type adds one.'
+          type: string
+        kind:
+          description: 'Search rows only: type on a row that is a type the query matched
+            by name or plural name, not an object. Absent on an object row.'
+          enum:
+          - type
+          type: string
         name:
+          type: string
+        plural_name:
+          description: 'Type rows only: the type''s plural name, empty when it has
+            none.'
           type: string
         properties:
           additionalProperties: {}
@@ -1087,6 +1173,8 @@ components:
         space_id:
           type: string
         type:
+          description: The object's type key, empty when its type is gone. Absent
+            on a type row.
           type: string
       type: object
     OptionRow:
@@ -1096,6 +1184,28 @@ components:
         name:
           type: string
       type: object
+    PendingObject:
+      properties:
+        error:
+          description: Cause of the error.
+          enum:
+          - network_error
+          type: string
+        id:
+          type: string
+        name:
+          type: string
+        status:
+          description: not_backed_up means the file didn't fit the quota.
+          enum:
+          - syncing
+          - queued
+          - error
+          - not_backed_up
+          type: string
+        type:
+          type: string
+      type: object
     PropertyRow:
       properties:
         format:
@@ -1103,6 +1213,56 @@ components:
         key:
           type: string
         name:
+          type: string
+      type: object
+    Publication:
+      properties:
+        include_invite:
+          description: The include_invite setting used to publish this snapshot.
+          type: boolean
+        invite_included:
+          description: Whether the public snapshot contains an invite link. Omitted
+            when an older publication did not record the outcome.
+          type: boolean
+        object_id:
+          description: Source object id. Use this as publication_id to remove the
+            public copy.
+          type: string
+        size_bytes:
+          description: Total published bytes, including files.
+          type: integer
+        slug:
+          type: string
+        url:
+          type: string
+      type: object
+    PublishRequest:
+      properties:
+        include_invite:
+          description: Request shared-space details and an existing invite. Defaults
+            to false. The invite must be available on this device and require approval
+            or grant at most read access. Check invite_included for the outcome.
+          type: boolean
+        slug:
+          description: Last segment of https://any.coop/{identity}/{slug}. A named
+            subdomain requires a plan with a registered Any Name. Use A–Z, a–z, digits,
+            hyphens, underscores, periods or tildes. The segments . and .. are reserved.
+          example: meeting-notes
+          type: string
+      required:
+      - slug
+      type: object
+    PublishResult:
+      properties:
+        dry_run:
+          description: True when the request was checked without exporting or uploading.
+          type: boolean
+        invite_included:
+          description: Whether the published snapshot contains a space invite link.
+            Omitted on a dry run.
+          type: boolean
+        url:
+          description: Public URL returned after publishing.
           type: string
       type: object
     Ref:
@@ -1126,11 +1286,20 @@ components:
             hint as ?name=value pairs joined by & and sorted by name, values verbatim.
           type: object
       type: object
+    RemovePublicationResult:
+      properties:
+        dry_run:
+          type: boolean
+        object_id:
+          type: string
+      type: object
     SchemaEntry:
       properties:
         endpoint:
+          description: The route the schema's document is sent to; absent on a guide
           type: string
         example:
+          description: One worked example the endpoint accepts; absent on a guide
           type: object
         example_body:
           description: An op schema's example wrapped as the request body it is sent
@@ -1143,13 +1312,32 @@ components:
             type: string
           type: array
           uniqueItems: false
+        guide:
+          description: A guide kind's markdown text, served without endpoint, schema
+            or example
+          type: string
         kind:
           type: string
         schema:
+          description: The strict generation schema; absent on a guide
           type: object
+      type: object
+    SchemaGuideEntry:
+      properties:
+        description:
+          type: string
+        kind:
+          type: string
+        url:
+          type: string
       type: object
     SchemaIndex:
       properties:
+        guides:
+          items:
+            $ref: '#/components/schemas/SchemaGuideEntry'
+          type: array
+          uniqueItems: false
         kinds:
           items:
             $ref: '#/components/schemas/SchemaIndexEntry'
@@ -1187,6 +1375,43 @@ components:
       properties:
         description:
           type: string
+        icon_image:
+          description: Icon id; download with GET /v2/spaces/{space_id}/files/{file_id}/content.
+          type: string
+        id:
+          description: |-
+            Id is the space's short reference: the last six characters of the
+            first half of its id. It is the full id instead when that tail is
+            shared with another visible space, or when the request asked for
+            `?ids=full`. Either spelling is accepted back on every route that
+            takes a space.
+          type: string
+        member_count:
+          description: Number of active participants in the local index.
+          minimum: 0
+          readOnly: true
+          type: integer
+        name:
+          type: string
+        role:
+          description: The caller's role, or no_permissions until their participant
+            is indexed.
+          enum:
+          - owner
+          - admin
+          - editor
+          - viewer
+          - no_permissions
+          readOnly: true
+          type: string
+      required:
+      - member_count
+      - role
+      type: object
+    SpaceReceipt:
+      properties:
+        description:
+          type: string
         dry_run:
           type: boolean
         icon_image:
@@ -1215,11 +1440,95 @@ components:
         name:
           type: string
       type: object
+    Storage:
+      properties:
+        left_bytes:
+          description: Free space after pending uploads that fit. Refused files take
+            no room.
+          type: integer
+        limit_bytes:
+          description: Payer's storage limit.
+          type: integer
+        pending_bytes:
+          description: This account's files here awaiting upload, still uncounted
+            by the node.
+          type: integer
+        used_bytes:
+          description: Node's last reported usage plus uploads it confirmed since.
+          type: integer
+      type: object
+    SyncStatus:
+      properties:
+        error:
+          description: Cause of offline or error.
+          enum:
+          - network_error
+          - incompatible_version
+          type: string
+        has_more:
+          description: More objects follow.
+          type: boolean
+        network:
+          description: Backup network, or local_only for none.
+          enum:
+          - anytype
+          - self_hosted
+          - local_only
+          type: string
+        not_backed_up_file_count:
+          description: Files refused for lack of room stay on the device that added
+            them and upload once they fit.
+          type: integer
+        notes:
+          description: One sentence per sync or storage issue and its fix.
+          items:
+            type: string
+          type: array
+          uniqueItems: false
+        objects:
+          description: This device's out-of-sync objects, last changed first. Page
+            with objects=true, offset and limit. Omitted in local_only or when empty.
+          items:
+            $ref: '#/components/schemas/PendingObject'
+          type: array
+          uniqueItems: false
+        pending_object_count:
+          description: App count of objects out of sync with the backup node. Includes
+            objects not yet downloaded, which `objects` omits.
+          type: integer
+        space_id:
+          type: string
+        status:
+          description: The app's object sync status. In local_only, devices sync on
+            one network without node backup. While connecting, this device hasn't
+            reached the backup node. Quota refusals don't affect status.
+          enum:
+          - synced
+          - syncing
+          - offline
+          - error
+          - network_needs_update
+          - local_only
+          - connecting
+          type: string
+        storage:
+          $ref: '#/components/schemas/Storage'
+        upgrade_needed:
+          type: boolean
+        uploading_file_count:
+          description: This account's files uploading here.
+          type: integer
+        warnings:
+          items:
+            $ref: '#/components/schemas/Issue'
+          type: array
+          uniqueItems: false
+      type: object
     TemplateRow:
       properties:
         default:
           description: True when this is the type's default_template, the one a create
-            with no template of its own starts from.
+            without a body or template starts from.
           type: boolean
         id:
           type: string
@@ -1508,6 +1817,7 @@ info:
     | Task | Request |
     | --- | --- |
     | Find available spaces | `GET /v2/spaces` |
+    | Watch for new and removed spaces | `GET /v2/spaces/stream` |
     | Search within a space | `POST /v2/spaces/{space_id}/search` |
     | Search across spaces | `POST /v2/search` |
     | Read a document | `GET /v2/spaces/{space_id}/objects/{object_id}` |
@@ -1556,6 +1866,9 @@ info:
 
     ### Space references
 
+    Reading one space returns its `id`, `name`, optional `description` and
+    `icon_image`, your `role` and the active `member_count` from the members list.
+
     A space is normally served with a short reference: the last six characters
     of the first half of its full `<cid>.<replicationKey>` id. Space-scoped routes
     accept either spelling. Resolution tries an exact id first, then a unique
@@ -1566,7 +1879,22 @@ info:
 
     A short reference is only unique among the spaces currently visible to the
     key. Joining another space can make it ambiguous. Use `?ids=full` whenever a
-    space reference will be stored outside the API.
+    space reference will be stored outside the API. The spaces stream serves full
+    ids only, for the same reason.
+
+    Object, collection, query and template creates return `link`, the
+    `anytype://` deep link that opens the new object in the Anytype app, and so
+    does every object read. A dry run creates nothing and returns no `link`. It
+    always carries full ids, so it is the form to store or give to a person.
+
+    In new content, that is an object create or inserted blocks, a link of
+    exactly the form `anytype://object?objectId=<id>&spaceId=<this space>`, with
+    no other parameter such as `cid`, `key` or `messageId`, is stored as an
+    object link, which counts toward the object's links and the target's
+    backlinks. This includes a document copied from a read: its same-space links
+    become object links, so the copy can link objects its source did not, and
+    those objects gain backlinks. Edits of existing blocks keep links as they
+    are.
 
     ## Read and search efficiently
 
@@ -1585,6 +1913,14 @@ info:
     instead of reading every object separately. A search row also carries
     `discussion`, the chat id of the object's comment thread, when it has one.
 
+    A search with a `query` and neither `type` nor filters also returns the types
+    whose name or plural name matches, first, as rows with `kind: "type"`, the
+    type `key` and its `plural_name` (empty when the type has none). Search the
+    space with that key as `type` to list the type's objects, or create an object
+    with it. These rows count toward `total`, `offset` and `limit` like any other
+    row. Matching is full-text search over type names, not a listing: list a
+    space's types to see them all.
+
     Lists use `offset` and `limit`, with 25 rows by default. Responses include
     `total` and `has_more`, plus a narrowing hint when truncated. Chat messages
     use an order-id cursor instead.
@@ -1594,6 +1930,34 @@ info:
     spaces. Its `total` is a lower bound when results are clipped; use `has_more`
     to continue paging. Warnings indicate when stores are still loading or
     unavailable, so retry later for a complete view.
+
+    ## Page width
+
+    Set a type's default width beside its layout in `type_settings`. For example,
+    this type uses the basic layout and gives its pages a width of 175%.
+
+    ```json
+    {"type_settings": {"layout": "basic", "layout_width_percent": 175}}
+    ```
+
+    On an existing type, send `{"type_settings":{"layout_width_percent":175}}`
+    to `PATCH /v2/spaces/{space_id}/types/{type}`. Send `null` in the same field
+    to clear the default. A type with no width setting uses 100%.
+
+    On a page or template, set `"layout_width_percent": 175` at the top level.
+    Object creation accepts it in the document and shortcut forms. Omission uses
+    the applied template's override, if present, then the type default. Set
+    `100` explicitly to keep a page at standard width on a wider type.
+    To change an existing page, send
+    `{"ops":[{"op":"set_layout_width","layout_width_percent":175}]}` to its PATCH
+    endpoint. Use `null` in the op to restore inheritance.
+
+    The native Model Context Protocol tools take `layout_width_percent` on
+    `create_type`, `create`, and `set_properties`. Both defaults and overrides
+    use 100–200 inclusive, including decimals. Values outside the range clamp
+    to the nearest endpoint with a warning. A value strictly between 0 and 1
+    also produces a percentage hint. For example, write `175` to express the
+    width that older AnyBlock documents stored as `0.75`.
 
     ## Edit with a batch of operations
 
@@ -1675,6 +2039,21 @@ info:
 
     A read does not fail because it encounters content its representation
     cannot express. Such content is reported in `warnings` beside the result.
+
+    A space can still be loading on this device, for example right after a first
+    sign-in. A write into it, or a read of one object, chat, query, collection,
+    widget list, or file, waits up to ten seconds for the load and then returns
+    `503` with code `space_loading` and a `Retry-After` header. Nothing was read
+    or written. Send the same request again after that delay. A template list
+    narrowed to a built-in type the space has not used yet can wait the same way.
+
+    A request refused for its own content, such as a missing field, is refused at
+    once and never waits. A dry run of a type delete or of a property create,
+    update or delete does not wait either: it answers from what is indexed so
+    far. While the space is loading, that answer carries a warning that results
+    can be incomplete, including when it is a refusal such as a `404`. Treat such
+    a refusal as provisional. The real write waits for the load first, so it
+    returns `503` in that case.
 
     ## Write chat messages
 
@@ -1816,6 +2195,63 @@ info:
     every chat that mentions you and every object whose discussion does, and a hit
     leaves the set once you mark those mentions read.
 
+    ## Watch your spaces
+
+    `GET /v2/spaces/stream` holds the spaces list open over Server-Sent Events,
+    so a client learns about a new space without polling. It serves the same rows
+    as `GET /v2/spaces`, always with full ids: `ids=compact` returns `400`.
+
+    It opens with one `space_added` event per space, in id order, then
+    `snapshot_complete`, also for an empty set. Live events follow:
+
+    - `space_added` with the space row when a space becomes visible: created,
+      joined, loaded after a failed load, or newly granted to the key
+    - `space_updated` with the whole row when its name, description, or icon
+      changes
+    - `space_removed` with `space_id` and a `reason` when a space leaves the set
+    - `not_granted_updated` when `has_not_granted_spaces` changes
+    - `stream_closed` with a `reason`, as the last event before the server ends
+      the stream
+
+    `snapshot_complete` and `not_granted_updated` carry `has_not_granted_spaces`,
+    with the meaning it has on the list.
+
+    A `space_removed` reason is one of:
+
+    - `access_removed`: the key's grant no longer covers the space
+    - `gone`: the account no longer holds the space. It was deleted or left
+    - `unavailable`: the account still holds the space, but it did not load on
+      this device or the account is still joining it. It can return as
+      `space_added`. If it is deleted or the key loses it first, a second
+      `space_removed` carries that final reason
+
+    Editing the key's grant changes the stream in place: spaces leave with
+    `access_removed` and arrive with `space_added`, with no reconnect. Revoking
+    the key ends the stream with `stream_closed` and reason `key_revoked`. An
+    expiring key ends it with `key_expired`. After either, a new request with the
+    same key returns `401`, so do not reconnect. A stream that ends with no
+    `stream_closed` can be reopened.
+
+    Events carry no id and nothing replays. After a reconnect the stream opens
+    with a fresh snapshot, and a space you hold that is absent from it has left
+    the set.
+
+    ## Check sync and storage
+
+    `GET /v2/spaces/{space_id}/sync` returns how the space's objects sync, as the
+    app shows it, and what is out of sync: pending objects, files still
+    uploading, and files not backed up because they did not fit in the storage
+    limit. `connecting` means this device has not reached the backup node yet.
+    It returns counts; add `?objects=true` for the list of what is out of sync.
+
+    `storage` is the quota the space's files count against: the owner's, or in a
+    one-to-one space your own. Its numbers are estimates. `notes` say what is wrong
+    and who can fix it.
+
+    A file upload reports the same `storage` with the new file counted. Its
+    `over_limit` says whether that file will fit, and `note` says what fixes it
+    when it will not. A multipart dry run gives the verdict before uploading.
+
     ## Download files and icons
 
     Use `GET /v2/spaces/{space_id}/files/{file_id}/content` with a file id or the
@@ -1861,7 +2297,6 @@ paths:
       - description: The version of the API to use
         in: header
         name: Anytype-Version
-        required: true
         schema:
           default: "2025-11-08"
           type: string
@@ -1883,20 +2318,48 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ValidationError'
-          description: Bad request
+                $ref: '#/components/schemas/PairingError'
+          description: 'bad_request: check the JSON, challenge_id and code. incorrect_answer:
+            ask the user to check the four-digit code for this challenge'
         "403":
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ForbiddenError'
           description: Untrusted request origin or host
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PairingError'
+          description: 'invalid_challenge_id: start a new challenge if the user still
+            wants to pair'
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PairingError'
+          description: 'challenge_not_approved: wait for Desktop approval and submit
+            the displayed code with the same challenge_id'
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PairingError'
+          description: Too many pairing attempts
         "500":
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ServerError'
           description: Internal server error
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PairingError'
+          description: 'account_not_running: open Anytype Desktop and sign in before
+            pairing'
       summary: Create an API key
       tags:
       - Auth
@@ -1912,7 +2375,6 @@ paths:
       - description: The version of the API to use
         in: header
         name: Anytype-Version
-        required: true
         schema:
           default: "2025-11-08"
           type: string
@@ -1935,19 +2397,34 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ValidationError'
-          description: Bad request
+          description: 'bad_request: send valid JSON with a nonempty app_name of at
+            most 128 bytes'
         "403":
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ForbiddenError'
           description: Untrusted request origin or host
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PairingError'
+          description: 'pairing_rate_limited: stop requesting challenges and ask the
+            user to check Anytype Desktop for a pairing prompt'
         "500":
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ServerError'
           description: Internal server error
+        "503":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PairingError'
+          description: 'account_not_running: open Anytype Desktop and sign in before
+            pairing'
       summary: Create a challenge
       tags:
       - Auth
@@ -2015,7 +2492,8 @@ paths:
     get:
       operationId: get_schema
       parameters:
-      - description: Schema kind, as listed by GET /v2/schemas
+      - description: 'Schema kind, as listed by GET /v2/schemas; guide: how to build
+          for someone'
         in: path
         name: kind
         required: true
@@ -2027,7 +2505,7 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SchemaEntry'
-          description: Schema + example
+          description: Schema + example, or a guide's markdown
         "400":
           $ref: '#/components/responses/BadRequest'
         "401":
@@ -2051,9 +2529,9 @@ paths:
         `ops` array, not a whole request body.
       operationId: get_op_schema
       parameters:
-      - description: 'Op name: set_properties, set_type, update_block, replace_subtree,
-          insert_blocks, move_block, delete_block, replace_text, set_cell, update_view,
-          insert_view, move_view, delete_view, add_items, remove_items'
+      - description: 'Op name: set_properties, set_layout_width, set_type, update_block,
+          replace_subtree, insert_blocks, move_block, delete_block, replace_text,
+          set_cell, update_view, insert_view, move_view, delete_view, add_items, remove_items'
         in: path
         name: op
         required: true
@@ -2085,11 +2563,12 @@ paths:
       - Schemas
   /v2/search:
     post:
-      description: Type keys and option names resolve per space; unresolved spaces
-        produce warnings. Searches loaded spaces using query as full text over names
-        and indexed content. total is a lower bound when clipped; use has_more to
-        request further pages. Warnings report loading or unavailable stores. Each
-        row carries space_id.
+      description: Searches loaded spaces; type keys and option names resolve per
+        space. Warnings report skipped or unavailable spaces. total is a lower bound
+        when clipped; page while has_more. Rows carry space_id. Without type, filter
+        or filters, types whose name matches query lead as rows with kind type; search_space
+        with type set to a row's key lists its objects, create_object with it adds
+        one.
       operationId: search_global
       parameters:
       - description: Items to skip
@@ -2177,7 +2656,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ListResponse-ObjectRow'
-          description: Minimal object rows with space_id
+          description: Minimal object rows with space_id, led by the types a text
+            query matches by name (kind type)
         "400":
           content:
             application/json:
@@ -2195,11 +2675,12 @@ paths:
       - Search
   /v2/spaces:
     get:
-      description: 'Returns only live spaces accessible to this API key. A space that
-        is deleted, left, or still joining does not appear. has_not_granted_spaces
-        is true when other live user spaces are excluded by the key''s grant; if a
-        requested space is missing, ask the user to grant access. This flag is independent
-        of pagination: total and has_more describe only accessible spaces.'
+      description: 'The Anytype app calls a space a channel: a channel the user names
+        is a space here, not a chat. Returns the live spaces this API key can access,
+        including one still loading; deleted, left or still-joining ones do not appear.
+        has_not_granted_spaces is true when the key''s grant excludes other live spaces:
+        if one is missing, ask the user to grant access. total counts accessible spaces
+        only.'
       operationId: list_spaces
       parameters:
       - description: compact (default) is the short space reference; full is the whole
@@ -2239,9 +2720,12 @@ paths:
       tags:
       - Spaces
     post:
-      description: A retry the server already handled makes a second space unless
-        it carries the same idempotency key. A dry run validates the body and stops
-        there; creating a space cannot be simulated.
+      description: 'The Anytype app calls a space a channel: create one when the user
+        asks for a new channel. A retry with the same Idempotency-Key and body replays
+        the first reply; the same key with another body gets 409 idempotency_conflict.
+        A tool call has no key, so check list_spaces before repeating one whose outcome
+        is unknown. A dry run validates the body and stops there; creating a space
+        cannot be simulated.'
       operationId: create_space
       parameters:
       - description: Validate the body without creating
@@ -2274,13 +2758,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Space'
+                $ref: '#/components/schemas/SpaceReceipt'
           description: Dry run; validation result without committing
         "201":
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Space'
+                $ref: '#/components/schemas/SpaceReceipt'
           description: Created space
         "400":
           content:
@@ -2305,8 +2789,9 @@ paths:
       - Spaces
   /v2/spaces/{space_id}:
     get:
-      description: Only live spaces are served. A space that is deleted, left, or
-        still joining is a 404.
+      description: The Anytype app calls a space a channel. Live spaces include your
+        role and the active member_count. A space that is deleted, left, or still
+        joining is a 404; one still loading on this device is served.
       operationId: get_space
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -2346,9 +2831,9 @@ paths:
       tags:
       - Spaces
     patch:
-      description: At least one of the two fields must be present; a field left out
-        keeps its current value. The space icon and the default object type are not
-        writable through this API.
+      description: The Anytype app calls a space a channel. At least one of the two
+        fields must be present; a field left out keeps its current value. The space
+        icon and the default object type are not writable through this API.
       operationId: update_space
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -2386,7 +2871,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Space'
+                $ref: '#/components/schemas/SpaceReceipt'
           description: The updated space row
         "400":
           content:
@@ -2410,6 +2895,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Update a space
@@ -2543,6 +3030,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Create a chat
@@ -2616,6 +3105,8 @@ paths:
           description: Chat not found
         "410":
           $ref: '#/components/responses/Gone'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: List chat messages
@@ -2695,6 +3186,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Send a chat message
@@ -2762,6 +3255,8 @@ paths:
           $ref: '#/components/responses/Gone'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Delete a chat message
@@ -2842,6 +3337,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Update chat message text
@@ -2921,6 +3418,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Toggle a chat reaction
@@ -2994,6 +3493,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
           description: Too many streams held at once; close one, retrying cannot succeed
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Stream chat messages
@@ -3069,6 +3570,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Mark chat activity as read
@@ -3163,6 +3666,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
           description: Publication failed
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Publish chat status
@@ -3309,6 +3814,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Create a collection
@@ -3385,6 +3892,8 @@ paths:
           description: Space, collection or view not found
         "410":
           $ref: '#/components/responses/Gone'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: List collection objects
@@ -3443,6 +3952,8 @@ paths:
           description: Space or collection not found
         "410":
           $ref: '#/components/responses/Gone'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: List collection views
@@ -3450,10 +3961,11 @@ paths:
       - Lists
   /v2/spaces/{space_id}/files:
     post:
-      description: 'Send multipart/form-data with a `file` field, or JSON {"url":
-        …}. A source that refuses the fetch, or a URL that cannot be fetched, is a
-        400 naming /url; only a genuine server fault answers 500. The id that comes
-        back is the one file blocks, image blocks and icon_image values reference.'
+      description: Send multipart/form-data field `file` or JSON {"url":…}. Failed
+        or refused fetches return 400 at /url. Only server faults return 500. Use
+        the returned id in file and image blocks and icon_image. `storage` includes
+        this file in the space's quota. With over_limit=true, backup waits for room.
+        Multipart dry runs check fit before upload.
       operationId: upload_file
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -3523,6 +4035,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Upload a file
@@ -3681,6 +4195,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
           description: File content could not be read
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Get file content
@@ -3774,6 +4290,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
           description: File content could not be read
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Get file headers
@@ -3920,12 +4438,11 @@ paths:
       tags:
       - Objects
     post:
-      description: A select value naming an option the property does not hold is refused
-        unless `create_missing_options=true` is set. An unknown type or property key
-        is rejected. The body is a full AnyBlock document or the shortcut {type, name,
-        properties, markdown}; a document-only member such as `blocks` picks the document.
-        `template` starts the object from one; absent, the type's `default_template`
-        applies.
+      description: 'Send an AnyBlock document or the shortcut {type, name, icon, properties,
+        markdown, layout_width_percent}. Members such as `blocks` select the document
+        form. `template` picks a template; omitted, the type''s `default_template`
+        applies unless you send a body. New select options require `create_missing_options=true`.
+        Give it a body worth opening: sections under headings, with lists.'
       operationId: create_object
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -3952,6 +4469,11 @@ paths:
               anyOf:
                 - additionalProperties: false
                   properties:
+                    icon:
+                      type: object
+                    layout_width_percent:
+                      description: Page width from 100 to 200 percent. Omit for the template or type default. Out-of-range values clamp with a warning.
+                      type: number
                     markdown:
                       description: 'markdown body parsed into blocks server-side, part of the same single create (dry runs validate it too); at most 2048 parsed blocks. Start it at the first section: a leading heading that repeats the name is dropped, and with no name a leading # heading becomes the name'
                       maxLength: 1048576
@@ -3976,7 +4498,7 @@ paths:
                       maxProperties: 128
                       type: object
                     template:
-                      description: 'id of the template this object starts from. Leave it out: the type''s default_template applies when it has one, and nothing is applied when it does not. Reading the type first is not needed. The result names the template that was applied, how many blocks it added, and whether the body is those blocks followed by yours. Send "none" to start from nothing'
+                      description: id of the template this object starts from, or "none". Left out, the type's default_template applies only when the create sends no non-empty markdown or blocks; otherwise the object starts from your body alone. Reading the type first is not needed. The result names the template applied, whether your body follows it, and once created how many blocks it added
                       maxLength: 256
                       type: string
                     type:
@@ -4002,9 +4524,15 @@ paths:
                     icon:
                       type: object
                     kind:
+                      description: 'document kind: omit it for an ordinary object; template makes a template'
                       enum:
                         - page
                         - template
+                    layout_width_percent:
+                      description: Page or template width in percent. Use 100 for standard width and 200 for the widest layout. Omit to inherit the type default. Out-of-range values use the nearest endpoint with a warning.
+                      examples:
+                        - 175
+                      type: number
                     properties:
                       type: object
                     query_source:
@@ -4042,6 +4570,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Create an object
@@ -4110,6 +4640,8 @@ paths:
           $ref: '#/components/responses/Gone'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Delete an object
@@ -4187,6 +4719,8 @@ paths:
           description: Object or space not found
         "410":
           $ref: '#/components/responses/Gone'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Get an object
@@ -4251,6 +4785,7 @@ paths:
                       op:
                         enum:
                           - set_properties
+                          - set_layout_width
                           - set_type
                           - update_block
                           - replace_subtree
@@ -4313,6 +4848,8 @@ paths:
             edit
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Update an object
@@ -4386,11 +4923,101 @@ paths:
           $ref: '#/components/responses/Gone'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Start an object's discussion
       tags:
       - Chat
+  /v2/spaces/{space_id}/objects/{object_id}/publish:
+    post:
+      description: Anyone with the URL can view the page, files and linked object
+        metadata. Republish to show edits. Hosted limits are 10 MiB by default or
+        100 MiB with a registered Any Name, including files and compressed page data.
+      operationId: publish_object
+      parameters:
+      - description: Space id, from GET /v2/spaces
+        in: path
+        name: space_id
+        required: true
+        schema:
+          type: string
+      - description: Object id, from GET /v2/spaces/{space_id}/objects
+        in: path
+        name: object_id
+        required: true
+        schema:
+          type: string
+      - description: Check the slug and object without exporting or uploading. Size
+          and URL availability are checked when publishing.
+        in: query
+        name: dry_run
+        schema:
+          type: boolean
+      - description: Replay the result of the same request
+        in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublishRequest'
+        description: Page address and optional space invite
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PublishResult'
+          description: Public URL after publishing, or a dry-run receipt
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Invalid publishing request
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/NotFound'
+        "409":
+          $ref: '#/components/responses/Conflict'
+        "410":
+          $ref: '#/components/responses/Gone'
+        "413":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: The publication exceeds the account limit or the request body
+            exceeds 1 MiB
+        "429":
+          $ref: '#/components/responses/RateLimited'
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Publishing failed
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Publishing unavailable
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
+      security:
+      - bearerauth: []
+      summary: Publish an object snapshot to the web
+      tags:
+      - Objects
   /v2/spaces/{space_id}/objects/{object_id}/restore:
     post:
       description: Moves an archived object out of the Bin. Any user content the key
@@ -4445,6 +5072,8 @@ paths:
           $ref: '#/components/responses/Gone'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Restore an object
@@ -4594,6 +5223,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Create a property
@@ -4644,6 +5275,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Delete a property
@@ -4715,6 +5348,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Update a property
@@ -4777,6 +5412,129 @@ paths:
       summary: List property options
       tags:
       - Properties
+  /v2/spaces/{space_id}/publications:
+    get:
+      description: Lists this account's published pages in the space with their URLs,
+        sizes and invite status.
+      operationId: list_publications
+      parameters:
+      - description: Space id, from GET /v2/spaces
+        in: path
+        name: space_id
+        required: true
+        schema:
+          type: string
+      - description: Items to skip
+        in: query
+        name: offset
+        schema:
+          default: 0
+          type: integer
+      - description: Items to return
+        in: query
+        name: limit
+        schema:
+          default: 25
+          type: integer
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListResponse-Publication'
+          description: Published pages
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/NotFound'
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Listing failed
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Publishing unavailable
+      security:
+      - bearerauth: []
+      summary: List published pages
+      tags:
+      - Objects
+  /v2/spaces/{space_id}/publications/{publication_id}:
+    delete:
+      description: Takes the public copy offline, even if the source object was deleted.
+      operationId: remove_publication
+      parameters:
+      - description: Space id, from GET /v2/spaces
+        in: path
+        name: space_id
+        required: true
+        schema:
+          type: string
+      - description: Published object_id, from GET /v2/spaces/{space_id}/publications
+        in: path
+        name: publication_id
+        required: true
+        schema:
+          type: string
+      - description: Check that the public copy exists without removing it
+        in: query
+        name: dry_run
+        schema:
+          type: boolean
+      - description: Replay the result of the same request
+        in: header
+        name: Idempotency-Key
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RemovePublicationResult'
+          description: Removed publication or dry-run receipt
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Publication or space not found
+        "409":
+          $ref: '#/components/responses/Conflict'
+        "429":
+          $ref: '#/components/responses/RateLimited'
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Removal failed
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Publishing unavailable
+      security:
+      - bearerauth: []
+      summary: Remove a published page
+      tags:
+      - Objects
   /v2/spaces/{space_id}/queries:
     post:
       description: Filter and sort property keys are checked against the type the
@@ -4869,7 +5627,7 @@ paths:
                   maxLength: 256
                   type: string
                 views:
-                  description: 'the query''s views, each whole: the fields the insert_view op''s set takes (except filter: write a view''s filters as nodes here), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All'
+                  description: 'the query''s views, each whole: the fields the insert_view op''s set takes (except filter: write a view''s filters as nodes here; and except groups: a kanban here takes its columns in option order, and update_view can set them), plus its columns. Mutually exclusive with top-level filter/sorts, which build one view named All'
                   items:
                     properties:
                       alternate_rows:
@@ -5051,6 +5809,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Create a query
@@ -5128,6 +5888,8 @@ paths:
           description: Space, query or view not found
         "410":
           $ref: '#/components/responses/Gone'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: List query results
@@ -5186,6 +5948,8 @@ paths:
           description: Space or query not found
         "410":
           $ref: '#/components/responses/Gone'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: List query views
@@ -5193,13 +5957,14 @@ paths:
       - Lists
   /v2/spaces/{space_id}/search:
     post:
-      description: '`filter` and `filters` are two spellings of the same thing, the
-        compact string and the structured array; sending both is refused. This is
-        a read carried by POST because the query needs a body, so pagination stays
-        in the query string and a `limit` or `offset` in the body is refused.'
+      description: '`filter` (compact string) and `filters` (structured array) spell
+        one filter; send one. Pagination is a query parameter, refused in the body.
+        Without type, filter or filters, types whose name matches query lead as rows
+        with kind type; search_space with type set to a row''s key lists its objects,
+        create_object with it adds one.'
       operationId: search_space
       parameters:
-      - description: Space id, from GET /v2/spaces
+      - description: 'Space id, from GET /v2/spaces (every space: POST /v2/search)'
         in: path
         name: space_id
         required: true
@@ -5283,7 +6048,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ListResponse-ObjectRow'
-          description: Minimal object rows
+          description: Minimal object rows, led by the types a text query matches
+            by name (kind type)
         "400":
           content:
             application/json:
@@ -5422,11 +6188,82 @@ paths:
       summary: Stream a space search
       tags:
       - Search
+  /v2/spaces/{space_id}/sync:
+    get:
+      description: App sync status and counts of pending objects, uploads and files
+        over quota. Outside local_only, storage estimates the owner's quota (yours
+        in one-to-one spaces) once the backup node reports it. notes give issues and
+        fixes.
+      operationId: get_sync_status
+      parameters:
+      - description: Space id, from GET /v2/spaces
+        in: path
+        name: space_id
+        required: true
+        schema:
+          type: string
+      - description: List out-of-sync objects (counts only by default)
+        in: query
+        name: objects
+        schema:
+          type: boolean
+      - description: Objects to skip
+        in: query
+        name: offset
+        schema:
+          default: 0
+          type: integer
+      - description: Page size
+        in: query
+        name: limit
+        schema:
+          default: 25
+          type: integer
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncStatus'
+          description: Space sync status
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Invalid objects or limit
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Space missing or unavailable
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Failed to read sync counts
+        "501":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Sync status unsupported
+      security:
+      - bearerauth: []
+      summary: Get the sync status
+      tags:
+      - Spaces
   /v2/spaces/{space_id}/templates:
     get:
       description: '`type` narrows the list to the templates of one type. Each row''s
         id is what a create passes in `template`, and `default` marks the one a create
-        of that type starts from on its own.'
+        of that type without a body or template starts from.'
       operationId: list_templates
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -5476,6 +6313,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
           description: Space not found or unavailable
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: List templates
@@ -5520,6 +6359,11 @@ paths:
                   type: object
                 kind:
                   const: template
+                layout_width_percent:
+                  description: Page or template width in percent. Use 100 for standard width and 200 for the widest layout. Omit to inherit the type default. Out-of-range values use the nearest endpoint with a warning.
+                  examples:
+                    - 175
+                  type: number
                 properties:
                   type: object
                 query_source:
@@ -5561,6 +6405,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Create a template
@@ -5613,10 +6459,11 @@ paths:
       tags:
       - Types
     post:
-      description: A `property_definitions` entry naming a property that does not
-        exist creates it alongside the type. The body is either the flat type body
-        or an AnyBlock document with kind "object_type"; `kind` or `type_settings`
-        picks the document form.
+      description: 'A `property_definitions` entry naming an unknown property creates
+        it, with the options it lists. The body is the flat type body or an AnyBlock
+        document with kind "object_type" (`kind` or `type_settings` picks it). A type''s
+        own views are where its objects are browsed: add a kanban grouped by its status
+        and a table of its useful fields with update_type insert_view.'
       operationId: create_type
       parameters:
       - description: Space id, from GET /v2/spaces
@@ -5630,8 +6477,8 @@ paths:
         name: dry_run
         schema:
           type: boolean
-      - description: 'Create select options for names the property does not hold yet
-          (default false: an unmatched name is refused)'
+      - description: 'Create options for names an existing select property lacks (default
+          false: refused; a new property''s declared options need no flag)'
         in: query
         name: create_missing_options
         schema:
@@ -5650,7 +6497,7 @@ paths:
                       pattern: ^[a-zA-Z0-9_]+$
                       type: string
                     default_template:
-                      description: id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it
+                      description: id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it
                       maxLength: 256
                       type: string
                     default_view:
@@ -5664,7 +6511,6 @@ paths:
                         - graph
                       type: string
                     icon:
-                      additionalProperties: false
                       description: 'give format plus its own member: emoji, name or file'
                       oneOf:
                         - properties:
@@ -5676,10 +6522,21 @@ paths:
                         - properties:
                             format:
                               const: icon
+                            name:
+                              description: a built-in icon name, with format icon
+                              maxLength: 64
+                              pattern: ^[^/]+$
+                              type: string
                           required:
                             - format
                             - name
                         - properties:
+                            emoji: false
+                            file:
+                              description: id of an image object in this space, with format file
+                              maxLength: 255
+                              pattern: ^[^/]+$
+                              type: string
                             format:
                               const: file
                           required:
@@ -5703,23 +6560,14 @@ paths:
                           maxLength: 32
                           minLength: 1
                           type: string
-                        file:
-                          description: id of an image object in this space, with format file
-                          maxLength: 4096
-                          minLength: 1
-                          type: string
                         format:
                           enum:
                             - emoji
                             - icon
                             - file
                           type: string
-                        name:
-                          description: a built-in icon name, with format icon
-                          maxLength: 256
-                          minLength: 1
-                          type: string
                       type: object
+                      unevaluatedProperties: false
                     layout:
                       description: the layout instances of this type get; basic unless you need another
                       enum:
@@ -5731,6 +6579,9 @@ paths:
                         - set
                         - collection
                       type: string
+                    layout_width_percent:
+                      description: Default width of pages of this type, from 100 (standard) to 200 (widest), including decimals. Out-of-range inputs clamp with a warning. On PATCH send null to clear the default.
+                      type: number
                     name:
                       description: display name, singular. Required on POST; on PATCH send it only to rename
                       maxLength: 4096
@@ -5746,7 +6597,7 @@ paths:
                         description: names its property by name or by property, one of the two
                         properties:
                           format:
-                            description: the new property's format; omit it and an unknown name is created as text
+                            description: the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image
                             enum:
                               - text
                               - number
@@ -5766,7 +6617,7 @@ paths:
                             minLength: 1
                             type: string
                           options:
-                            description: 'select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true'
+                            description: 'select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true'
                             items:
                               additionalProperties: false
                               properties:
@@ -5801,6 +6652,9 @@ paths:
                   type: object
                 - additionalProperties: true
                   description: 'the type as an AnyBlock document: kind object_type, the definition under type_settings; its schema and a worked example come from GET /v2/schemas/type_document'
+                  not:
+                    required:
+                      - layout_width_percent
                   properties:
                     cover:
                       type: object
@@ -5811,6 +6665,12 @@ paths:
                     properties:
                       type: object
                     type_settings:
+                      properties:
+                        layout_width_percent:
+                          description: Default width for pages of this type, from 100 (standard) to 200 (widest). Omit for 100%. Out-of-range values clamp with a warning.
+                          examples:
+                            - 175
+                          type: number
                       type: object
                   type: object
               description: the flat type body, or the interchange document with kind object_type
@@ -5845,6 +6705,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Create a type
@@ -5895,6 +6757,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Delete a type
@@ -5941,6 +6805,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
           description: Type not found
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Get a type
@@ -5976,8 +6842,8 @@ paths:
         name: dry_run
         schema:
           type: boolean
-      - description: 'Create select options for names the property does not hold yet
-          (default false: an unmatched name is refused)'
+      - description: 'Create options for names an existing select property lacks (default
+          false: refused; a new property''s declared options need no flag)'
         in: query
         name: create_missing_options
         schema:
@@ -5991,7 +6857,7 @@ paths:
                   description: the flat body, every member optional; at least one
                   properties:
                     default_template:
-                      description: id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it
+                      description: id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it
                       maxLength: 256
                       type: string
                     default_view:
@@ -6005,7 +6871,6 @@ paths:
                         - graph
                       type: string
                     icon:
-                      additionalProperties: false
                       description: 'give format plus its own member: emoji, name or file'
                       oneOf:
                         - properties:
@@ -6017,10 +6882,21 @@ paths:
                         - properties:
                             format:
                               const: icon
+                            name:
+                              description: a built-in icon name, with format icon
+                              maxLength: 64
+                              pattern: ^[^/]+$
+                              type: string
                           required:
                             - format
                             - name
                         - properties:
+                            emoji: false
+                            file:
+                              description: id of an image object in this space, with format file
+                              maxLength: 255
+                              pattern: ^[^/]+$
+                              type: string
                             format:
                               const: file
                           required:
@@ -6044,23 +6920,14 @@ paths:
                           maxLength: 32
                           minLength: 1
                           type: string
-                        file:
-                          description: id of an image object in this space, with format file
-                          maxLength: 4096
-                          minLength: 1
-                          type: string
                         format:
                           enum:
                             - emoji
                             - icon
                             - file
                           type: string
-                        name:
-                          description: a built-in icon name, with format icon
-                          maxLength: 256
-                          minLength: 1
-                          type: string
                       type: object
+                      unevaluatedProperties: false
                     layout:
                       description: the layout instances of this type get; basic unless you need another
                       enum:
@@ -6072,6 +6939,11 @@ paths:
                         - set
                         - collection
                       type: string
+                    layout_width_percent:
+                      description: Default width of pages of this type, from 100 (standard) to 200 (widest), including decimals. Out-of-range inputs clamp with a warning. On PATCH send null to clear the default.
+                      type:
+                        - number
+                        - "null"
                     name:
                       description: display name, singular. Required on POST; on PATCH send it only to rename
                       maxLength: 4096
@@ -6087,7 +6959,7 @@ paths:
                         description: names its property by name or by property, one of the two
                         properties:
                           format:
-                            description: the new property's format; omit it and an unknown name is created as text
+                            description: the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image
                             enum:
                               - text
                               - number
@@ -6107,7 +6979,7 @@ paths:
                             minLength: 1
                             type: string
                           options:
-                            description: 'select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true'
+                            description: 'select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true'
                             items:
                               additionalProperties: false
                               properties:
@@ -6142,7 +7014,6 @@ paths:
                   description: 'a partial type document: properties carries the type''s own details, type_settings the settings to change'
                   properties:
                     icon:
-                      additionalProperties: false
                       description: 'give format plus its own member: emoji, name or file'
                       oneOf:
                         - properties:
@@ -6154,10 +7025,21 @@ paths:
                         - properties:
                             format:
                               const: icon
+                            name:
+                              description: a built-in icon name, with format icon
+                              maxLength: 64
+                              pattern: ^[^/]+$
+                              type: string
                           required:
                             - format
                             - name
                         - properties:
+                            emoji: false
+                            file:
+                              description: id of an image object in this space, with format file
+                              maxLength: 255
+                              pattern: ^[^/]+$
+                              type: string
                             format:
                               const: file
                           required:
@@ -6181,23 +7063,14 @@ paths:
                           maxLength: 32
                           minLength: 1
                           type: string
-                        file:
-                          description: id of an image object in this space, with format file
-                          maxLength: 4096
-                          minLength: 1
-                          type: string
                         format:
                           enum:
                             - emoji
                             - icon
                             - file
                           type: string
-                        name:
-                          description: a built-in icon name, with format icon
-                          maxLength: 256
-                          minLength: 1
-                          type: string
                       type: object
+                      unevaluatedProperties: false
                     properties:
                       additionalProperties: false
                       description: the type's own details, name and description only
@@ -6217,7 +7090,7 @@ paths:
                       additionalProperties: false
                       properties:
                         default_template:
-                          description: id of the template new objects of this type start from unless the create names its own or sends none; empty string clears it
+                          description: id of the template a create of this type without a body starts from, unless it names its own or none; empty string clears it
                           maxLength: 256
                           type: string
                         default_view:
@@ -6241,6 +7114,11 @@ paths:
                             - set
                             - collection
                           type: string
+                        layout_width_percent:
+                          description: Default width of pages of this type, from 100 (standard) to 200 (widest), including decimals. Out-of-range inputs clamp with a warning. On PATCH send null to clear the default.
+                          type:
+                            - number
+                            - "null"
                         plural_name:
                           maxLength: 4096
                           type: string
@@ -6251,7 +7129,7 @@ paths:
                             description: names its property by name or by property, one of the two
                             properties:
                               format:
-                                description: the new property's format; omit it and an unknown name is created as text
+                                description: the new property's format; omit it and an unknown name is created as text. Use objects for a person or anything with a page of its own, url for a web link, files for an image
                                 enum:
                                   - text
                                   - number
@@ -6271,7 +7149,7 @@ paths:
                                 minLength: 1
                                 type: string
                               options:
-                                description: 'select and multi_select only: the option vocabulary; creating options here needs the create_missing_options parameter set to true'
+                                description: 'select and multi_select only: the option vocabulary, in the order it reads (a status in life-cycle order). The options of a property this request creates are created with it; adding options to an existing property needs the create_missing_options parameter set to true'
                                 items:
                                   additionalProperties: false
                                   properties:
@@ -6356,6 +7234,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Update a type
@@ -6415,6 +7295,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
           description: Space not found or unavailable
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: List widgets
@@ -6546,6 +7428,8 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Create a widget
@@ -6613,6 +7497,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Delete a widget
@@ -6741,11 +7627,63 @@ paths:
           $ref: '#/components/responses/RequestTooLarge'
         "429":
           $ref: '#/components/responses/RateLimited'
+        "503":
+          $ref: '#/components/responses/SpaceLoading'
       security:
       - bearerauth: []
       summary: Update a widget
       tags:
       - Widgets
+  /v2/spaces/stream:
+    get:
+      description: 'The spaces list, held open. Opens with a space_added per space
+        and snapshot_complete, then space_added, space_updated, space_removed and
+        not_granted_updated as the answer changes, a grant edit included. Space ids
+        are always full. stream_closed is the last event when the key is revoked or
+        expires. Events carry no id: a reconnect is a fresh snapshot.'
+      operationId: stream_spaces
+      parameters:
+      - description: full, the only shape this stream serves; compact is refused
+        in: query
+        name: ids
+        schema:
+          type: string
+      - description: Keepalive cadence in seconds
+        in: query
+        name: heartbeat
+        schema:
+          default: 30
+          maximum: 60
+          minimum: 1
+          type: integer
+      responses:
+        "200":
+          content:
+            text/event-stream:
+              schema:
+                type: string
+          description: Server-Sent Events stream
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: ids=compact (validation_failed)
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "429":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+          description: Too many streams held at once; close one, retrying cannot succeed
+      security:
+      - bearerauth: []
+      summary: Stream your spaces
+      tags:
+      - Spaces
   /v2/validate:
     post:
       description: 'Structure and format rules only. Nothing is resolved against a
@@ -6778,6 +7716,11 @@ paths:
                   type: object
                 icon:
                   type: object
+                layout_width_percent:
+                  description: Page or template width in percent. Use 100 for standard width and 200 for the widest layout. Omit to inherit the type default. Out-of-range values use the nearest endpoint with a warning.
+                  examples:
+                    - 175
+                  type: number
                 option_ids:
                   type: object
                 properties:

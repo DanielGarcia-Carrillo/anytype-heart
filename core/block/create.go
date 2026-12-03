@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/globalsign/mgo/bson"
@@ -153,6 +154,40 @@ func (s *Service) CreateOneToOneFromLink(ctx context.Context, spaceDescription s
 	return spaceId, startingPageId, nil
 
 }
+
+// createGrace is how long a space create goes on after its caller stops
+// waiting. A new space's first load is local and normally takes well under
+// a second; the bound is for a load that keeps retrying, which would
+// otherwise hold the create, and an API caller's admission slot, for good.
+var createGrace = time.Minute
+
+// outliveCaller returns the context a space create runs under: the caller's
+// values but not its cancellation, because a create cut short by a caller
+// that hung up (an API client past its deadline, a reset gRPC stream) is
+// left half made: its workspace details, its use case or its chat missing.
+// It ends when this service closes, or createGrace after the caller leaves.
+// While the caller waits nothing changes for it.
+func (s *Service) outliveCaller(caller context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(caller))
+	stopOnClose := context.AfterFunc(s.componentCtx, cancel)
+	released := make(chan struct{})
+	stopOnLeave := context.AfterFunc(caller, func() {
+		grace := time.NewTimer(createGrace)
+		defer grace.Stop()
+		select {
+		case <-grace.C:
+			cancel()
+		case <-released:
+		}
+	})
+	return ctx, func() {
+		close(released)
+		stopOnLeave()
+		stopOnClose()
+		cancel()
+	}
+}
+
 func (s *Service) CreateWorkspace(ctx context.Context, req *pb.RpcWorkspaceCreateRequest) (spaceID string, startingPageId string, err error) {
 	spaceDetails := domain.NewDetailsFromProto(req.Details)
 
@@ -164,6 +199,13 @@ func (s *Service) CreateWorkspace(ctx context.Context, req *pb.RpcWorkspaceCreat
 	if err = validateSpaceDescription(spaceDescription); err != nil {
 		return "", "", err
 	}
+	if err = ctx.Err(); err != nil {
+		// the caller left before anything was made: make nothing, or a retry
+		// of its own would make a second space
+		return "", "", err
+	}
+	ctx, release := s.outliveCaller(ctx)
+	defer release()
 
 	// when RequestMetadataKey is passed it means we create from a deeplink / QR code
 	if spaceDescription.OneToOneRequestMetadataKey != "" {
@@ -196,7 +238,9 @@ func (s *Service) CreateWorkspace(ctx context.Context, req *pb.RpcWorkspaceCreat
 				Value: domain.Int64(spaceUxType),
 			})
 		}
-		return b.SetDetails(nil, details, true)
+		// nil for the apps; for a local-API request, attribution only —
+		// the events broadcast either way
+		return b.SetDetails(session.AttributionOnly(ctx), details, true)
 	})
 	if err != nil {
 		return "", "", fmt.Errorf("set details for space %s: %w", newSpace.Id(), err)
